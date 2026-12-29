@@ -27,6 +27,8 @@ pub mod packet;
 #[cfg(target_os = "linux")]
 mod sys;
 
+use std::time::Duration;
+
 #[cfg(target_os = "linux")]
 use std::{
     collections::VecDeque,
@@ -34,14 +36,18 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr},
     num::NonZero,
     path::PathBuf,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
 };
 
 #[cfg(target_os = "linux")]
 use bytes::Bytes;
 #[cfg(target_os = "linux")]
-use tokio::{runtime::Handle, task::JoinHandle};
+use tokio::{runtime::Handle, task::JoinHandle, time::MissedTickBehavior};
 #[cfg(target_os = "linux")]
 use tracing::{debug, error, info, warn};
 
@@ -159,6 +165,9 @@ pub struct XdpConfig {
     pub blacklist_max_ips: u32,
     /// Maximum entries in the CIDR IPv4 `blacklist_net` LPM trie map.
     pub blacklist_max_cidrs: u32,
+    /// Interval for periodic aggregated `info!` statistics logging (`fast_hits`, `fallbacks`,
+    /// `drops`, and optional `blacklist_drops`). Set to `None` to disable periodic logging.
+    pub stats_log_interval: Option<Duration>,
 }
 
 impl XdpConfig {
@@ -186,6 +195,7 @@ impl XdpConfig {
             enable_blacklist: false,
             blacklist_max_ips: 131_072,
             blacklist_max_cidrs: 16_384,
+            stats_log_interval: Some(Duration::from_secs(60)),
         }
     }
 
@@ -258,6 +268,12 @@ impl XdpConfig {
                 "xdp batch_size must be > 0",
             ));
         }
+        if matches!(self.stats_log_interval, Some(d) if d.is_zero()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "xdp stats_log_interval must be > 0",
+            ));
+        }
         Ok(())
     }
 }
@@ -321,6 +337,124 @@ impl XdpBlacklist {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct XdpQueueStats {
+    fast_hits: AtomicU64,
+    fallbacks: AtomicU64,
+    drops: AtomicU64,
+}
+
+/// Aggregated snapshot of `AF_XDP` transport counters across all bound queues.
+#[cfg(target_os = "linux")]
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct XdpStatsSnapshot {
+    /// Queries answered directly from `FastTable` on the `AF_XDP` worker thread.
+    pub fast_hits: u64,
+    /// Queries dispatched to the Tokio `RequestHandler` fallback path (replied over `AF_XDP`).
+    pub fallbacks: u64,
+    /// Frames dropped before/during reply transmission (parse/ACL/ring/fallback-cap errors).
+    pub drops: u64,
+    /// Cumulative kernel-space XDP blacklist drops across all CPUs, if blacklist is enabled.
+    pub blacklist_drops: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+impl XdpStatsSnapshot {
+    /// Computes per-interval counter deltas relative to `prev`.
+    pub fn delta_since(self, prev: Self) -> Self {
+        let blacklist_drops = match (self.blacklist_drops, prev.blacklist_drops) {
+            (Some(cur), Some(old)) => Some(cur.saturating_sub(old)),
+            (Some(cur), None) => Some(cur),
+            (None, _) => None,
+        };
+        Self {
+            fast_hits: self.fast_hits.saturating_sub(prev.fast_hits),
+            fallbacks: self.fallbacks.saturating_sub(prev.fallbacks),
+            drops: self.drops.saturating_sub(prev.drops),
+            blacklist_drops,
+        }
+    }
+}
+
+/// Cloneable, lock-free handle for reading aggregated `AF_XDP` transport statistics.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub struct XdpStats {
+    queues: Arc<Vec<Arc<XdpQueueStats>>>,
+    blacklist: Option<XdpBlacklist>,
+}
+
+#[cfg(target_os = "linux")]
+impl XdpStats {
+    fn new(queue_count: usize, blacklist: Option<XdpBlacklist>) -> Self {
+        let queues = (0..queue_count)
+            .map(|_| Arc::new(XdpQueueStats::default()))
+            .collect();
+        Self {
+            queues: Arc::new(queues),
+            blacklist,
+        }
+    }
+
+    fn queue(&self, idx: usize) -> Arc<XdpQueueStats> {
+        Arc::clone(&self.queues[idx])
+    }
+
+    /// Reads the current aggregated counters across all queue workers and the optional XDP
+    /// blacklist drop counter.
+    pub fn snapshot(&self) -> XdpStatsSnapshot {
+        let mut snap = XdpStatsSnapshot::default();
+        for q in self.queues.iter() {
+            snap.fast_hits = snap
+                .fast_hits
+                .saturating_add(q.fast_hits.load(Ordering::Relaxed));
+            snap.fallbacks = snap
+                .fallbacks
+                .saturating_add(q.fallbacks.load(Ordering::Relaxed));
+            snap.drops = snap.drops.saturating_add(q.drops.load(Ordering::Relaxed));
+        }
+        snap.blacklist_drops = self.blacklist.as_ref().and_then(|bl| bl.drop_count().ok());
+        snap
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn log_xdp_stats(interface: &str, stats: &XdpStats, prev: &mut XdpStatsSnapshot) {
+    let cur = stats.snapshot();
+    let delta = cur.delta_since(*prev);
+    *prev = cur;
+    match (cur.blacklist_drops, delta.blacklist_drops) {
+        (Some(blacklist_drops), Some(blacklist_drops_delta)) => {
+            info!(
+                interface,
+                fast_hits = cur.fast_hits,
+                fallbacks = cur.fallbacks,
+                drops = cur.drops,
+                fast_hits_delta = delta.fast_hits,
+                fallbacks_delta = delta.fallbacks,
+                drops_delta = delta.drops,
+                blacklist_drops,
+                blacklist_drops_delta,
+                "AF_XDP stats"
+            );
+        }
+        _ => {
+            info!(
+                interface,
+                fast_hits = cur.fast_hits,
+                fallbacks = cur.fallbacks,
+                drops = cur.drops,
+                fast_hits_delta = delta.fast_hits,
+                fallbacks_delta = delta.fallbacks,
+                drops_delta = delta.drops,
+                "AF_XDP stats"
+            );
+        }
+    }
+}
+
 /// `AF_XDP` transport for UDP DNS serving on Linux.
 ///
 /// Construct [`Xdp`] **before** dropping privileges so that BPF loading, XDP attachment, and
@@ -334,6 +468,7 @@ pub struct Xdp {
     reloader: Option<FastTableReloader>,
     on_fast_hit: Option<FastPathHitCallback>,
     blacklist: Option<XdpBlacklist>,
+    stats: XdpStats,
 }
 
 #[cfg(target_os = "linux")]
@@ -484,6 +619,8 @@ impl Xdp {
             "XDP transport initialized"
         );
 
+        let stats = XdpStats::new(sockets.len(), blacklist.clone());
+
         Ok(Self {
             config,
             attachment,
@@ -492,12 +629,19 @@ impl Xdp {
             reloader: None,
             on_fast_hit: None,
             blacklist,
+            stats,
         })
     }
 
     /// Returns a cloneable handle to the kernel-space IPv4 blacklist maps, if enabled.
     pub fn blacklist(&self) -> Option<XdpBlacklist> {
         self.blacklist.clone()
+    }
+
+    /// Returns a cloneable handle for reading aggregated `AF_XDP` worker statistics
+    /// (`fast_hits`, `fallbacks`, `drops`, and optional `blacklist_drops`).
+    pub fn stats(&self) -> XdpStats {
+        self.stats.clone()
     }
 
     /// Returns `true` if `err` indicates that another XDP program is already attached to the
@@ -549,6 +693,7 @@ impl SealedTransport for Xdp {
             reloader,
             on_fast_hit,
             blacklist: _blacklist,
+            stats,
         } = self;
 
         let reloader = match reloader {
@@ -604,6 +749,7 @@ impl SealedTransport for Xdp {
             let config = config.clone();
             let rt_handle = rt_handle.clone();
             let err_tx = err_tx.clone();
+            let queue_stats = stats.queue(idx);
             let worker_name = format!("hickory-xdp-q{queue_id}");
 
             let join = thread::Builder::new()
@@ -618,9 +764,16 @@ impl SealedTransport for Xdp {
                         }
                     }
 
-                    if let Err(err) =
-                        run_queue_worker(queue_id, xsk, cx, reloader, on_fast_hit, config, rt_handle)
-                    {
+                    if let Err(err) = run_queue_worker(
+                        queue_id,
+                        xsk,
+                        cx,
+                        reloader,
+                        on_fast_hit,
+                        config,
+                        rt_handle,
+                        queue_stats,
+                    ) {
                         error!(queue_id, %err, "AF_XDP worker exited with error");
                         let _ = err_tx.blocking_send(err);
                     }
@@ -631,14 +784,37 @@ impl SealedTransport for Xdp {
         }
         drop(err_tx);
 
-        // Wait until graceful shutdown or a worker fails.
+        // Wait until graceful shutdown or a worker fails, periodically logging aggregated stats.
+        let mut stats_interval = config.stats_log_interval.map(|period| {
+            let mut iv = tokio::time::interval(period);
+            iv.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            iv
+        });
+        if let Some(iv) = stats_interval.as_mut() {
+            iv.tick().await;
+        }
+        let mut prev_stats = stats.snapshot();
+
         let mut first_err = None;
-        tokio::select! {
-            () = cx.shutdown.cancelled() => {}
-            maybe_err = err_rx.recv() => {
-                if let Some(err) = maybe_err {
-                    first_err = Some(err);
-                    cx.shutdown.cancel();
+        loop {
+            tokio::select! {
+                () = cx.shutdown.cancelled() => break,
+                maybe_err = err_rx.recv() => {
+                    if let Some(err) = maybe_err {
+                        first_err = Some(err);
+                        cx.shutdown.cancel();
+                    }
+                    break;
+                }
+                () = async {
+                    match stats_interval.as_mut() {
+                        Some(iv) => {
+                            iv.tick().await;
+                        }
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    log_xdp_stats(&config.interface, &stats, &mut prev_stats);
                 }
             }
         }
@@ -660,6 +836,7 @@ impl SealedTransport for Xdp {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[cfg(target_os = "linux")]
 fn run_queue_worker<T: RequestHandler>(
     queue_id: u32,
@@ -669,6 +846,7 @@ fn run_queue_worker<T: RequestHandler>(
     on_fast_hit: Option<FastPathHitCallback>,
     config: XdpConfig,
     rt_handle: Handle,
+    stats: Arc<XdpQueueStats>,
 ) -> io::Result<()> {
     let (mut local_table_version, mut local_table) = reloader.current();
     let frame_count = config.frame_count as usize;
@@ -889,11 +1067,20 @@ fn run_queue_worker<T: RequestHandler>(
             did_work = true;
         }
 
+        // 6. Publish single-writer counters for periodic stats reporting (Relaxed, no contention).
+        stats.fast_hits.store(fast_hits, Ordering::Relaxed);
+        stats.fallbacks.store(fallbacks, Ordering::Relaxed);
+        stats.drops.store(drops, Ordering::Relaxed);
+
         // 7. Sleep briefly in poll() only when idle to avoid spinning at 100% on quiet servers.
         if !did_work {
             xsk.poll_wait(!pending_tx.is_empty(), config.poll_timeout_ms)?;
         }
     }
+
+    stats.fast_hits.store(fast_hits, Ordering::Relaxed);
+    stats.fallbacks.store(fallbacks, Ordering::Relaxed);
+    stats.drops.store(drops, Ordering::Relaxed);
 
     debug!(
         queue_id,
@@ -905,4 +1092,74 @@ fn run_queue_worker<T: RequestHandler>(
 
     // Ensure no leaked frames remain when shutting down.
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xdp_stats_snapshot_and_delta() {
+        let stats = XdpStats::new(2, None);
+        let q0 = stats.queue(0);
+        let q1 = stats.queue(1);
+
+        q0.fast_hits.store(100, Ordering::Relaxed);
+        q0.fallbacks.store(5, Ordering::Relaxed);
+        q0.drops.store(2, Ordering::Relaxed);
+        q1.fast_hits.store(50, Ordering::Relaxed);
+        q1.fallbacks.store(3, Ordering::Relaxed);
+        q1.drops.store(1, Ordering::Relaxed);
+
+        let snap1 = stats.snapshot();
+        assert_eq!(snap1.fast_hits, 150);
+        assert_eq!(snap1.fallbacks, 8);
+        assert_eq!(snap1.drops, 3);
+        assert_eq!(snap1.blacklist_drops, None);
+
+        q0.fast_hits.store(130, Ordering::Relaxed);
+        q1.drops.store(4, Ordering::Relaxed);
+
+        let snap2 = stats.snapshot();
+        let delta = snap2.delta_since(snap1);
+        assert_eq!(delta.fast_hits, 30);
+        assert_eq!(delta.fallbacks, 0);
+        assert_eq!(delta.drops, 3);
+        assert_eq!(delta.blacklist_drops, None);
+    }
+
+    #[test]
+    fn xdp_stats_blacklist_delta() {
+        let prev = XdpStatsSnapshot {
+            fast_hits: 10,
+            fallbacks: 2,
+            drops: 1,
+            blacklist_drops: Some(7),
+        };
+        let cur = XdpStatsSnapshot {
+            fast_hits: 25,
+            fallbacks: 4,
+            drops: 1,
+            blacklist_drops: Some(12),
+        };
+        assert_eq!(
+            cur.delta_since(prev),
+            XdpStatsSnapshot {
+                fast_hits: 15,
+                fallbacks: 2,
+                drops: 0,
+                blacklist_drops: Some(5),
+            }
+        );
+    }
+
+    #[test]
+    fn xdp_config_rejects_zero_stats_interval() {
+        let mut cfg = XdpConfig::new("lo", 53);
+        assert_eq!(cfg.stats_log_interval, Some(Duration::from_secs(60)));
+        cfg.stats_log_interval = Some(Duration::ZERO);
+        assert!(cfg.validate().is_err());
+        cfg.stats_log_interval = None;
+        assert!(cfg.validate().is_ok());
+    }
 }
