@@ -16,7 +16,10 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use crate::proto::{
@@ -59,6 +62,108 @@ pub struct FastAnswer {
     pub sections: Box<[u8]>,
     /// Number of resource records in the answer section.
     pub answer_count: u16,
+    /// Optional zone identifier (for logging/metrics callbacks on fast-path hits).
+    pub zone_id: u64,
+}
+
+/// Metadata emitted for a fast-path authoritative hit (pure stack copy, zero heap allocation).
+#[allow(clippy::exhaustive_structs)]
+#[derive(Debug, Clone, Copy)]
+pub struct FastPathHit {
+    /// Zone identifier associated with the matching [`FastAnswer`].
+    pub zone_id: u64,
+    /// Lowercased wire-format QNAME bytes (`qname_wire[..qname_len]`).
+    pub qname_wire: [u8; MAX_WIRE_NAME_LEN],
+    /// Length of valid bytes in `qname_wire`.
+    pub qname_len: u8,
+    /// Client source IP address.
+    pub src_ip: std::net::IpAddr,
+}
+
+impl FastPathHit {
+    /// Decodes the lowercased wire-format QNAME into a dotted FQDN string (intended to be called
+    /// off the XDP hot path, e.g., on a background logging thread).
+    pub fn qname_to_string(&self) -> String {
+        let wire = &self.qname_wire[..usize::from(self.qname_len)];
+        let mut out = String::with_capacity(wire.len().max(1));
+        let mut pos = 0usize;
+        while pos < wire.len() {
+            let label_len = usize::from(wire[pos]);
+            pos += 1;
+            if label_len == 0 {
+                break;
+            }
+            if pos + label_len > wire.len() {
+                break;
+            }
+            for &b in &wire[pos..pos + label_len] {
+                out.push(b as char);
+            }
+            out.push('.');
+            pos += label_len;
+        }
+        if out.is_empty() {
+            out.push('.');
+        }
+        out
+    }
+}
+
+struct SharedFastTable {
+    version: AtomicU64,
+    table: RwLock<Arc<FastTable>>,
+}
+
+/// Cloneable hot-reload handle for swapping the immutable [`FastTable`] shared across CPU-pinned
+/// `AF_XDP` worker threads.
+///
+/// Workers check only a single `AtomicU64::load(Acquire)` once per RX batch and only acquire the
+/// read lock when the version number actually advances.
+#[derive(Clone)]
+pub struct FastTableReloader {
+    shared: Arc<SharedFastTable>,
+}
+
+impl FastTableReloader {
+    /// Creates a new reloader initialized with `initial`.
+    pub fn new(initial: Arc<FastTable>) -> Self {
+        Self {
+            shared: Arc::new(SharedFastTable {
+                version: AtomicU64::new(1),
+                table: RwLock::new(initial),
+            }),
+        }
+    }
+
+    /// Publishes a new immutable [`FastTable`] snapshot for all worker threads to pick up on their
+    /// next RX batch.
+    pub fn update(&self, table: Arc<FastTable>) {
+        let mut guard = self.shared.table.write().unwrap_or_else(|e| e.into_inner());
+        *guard = table;
+        drop(guard);
+        self.shared.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Returns the current table version number.
+    #[inline]
+    pub fn version(&self) -> u64 {
+        self.shared.version.load(Ordering::Acquire)
+    }
+
+    /// Returns the current table snapshot together with its version number.
+    pub fn current(&self) -> (u64, Arc<FastTable>) {
+        let version = self.version();
+        let guard = self.shared.table.read().unwrap_or_else(|e| e.into_inner());
+        (version, guard.clone())
+    }
+}
+
+impl std::fmt::Debug for FastTableReloader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FastTableReloader")
+            .field("version", &self.version())
+            .finish()
+    }
 }
 
 /// Immutable, lock-free authoritative lookup table shared across CPU-pinned XDP worker threads.
@@ -94,19 +199,50 @@ impl FastTable {
         server_max_payload: u16,
         has_nsid: bool,
     ) -> FastPathOutcome {
+        self.try_answer_inner(query, out, server_max_payload, has_nsid)
+            .0
+    }
+
+    /// Same as [`Self::try_answer`], and on [`FastPathOutcome::Replied`] populates `hit` with the
+    /// matching `zone_id` and lowercased wire-format QNAME for zero-allocation hot-path logging.
+    pub fn try_answer_with_hit(
+        &self,
+        query: &[u8],
+        out: &mut [u8],
+        server_max_payload: u16,
+        has_nsid: bool,
+        src_ip: std::net::IpAddr,
+    ) -> (FastPathOutcome, Option<FastPathHit>) {
+        let (outcome, hit_meta) = self.try_answer_inner(query, out, server_max_payload, has_nsid);
+        let hit = hit_meta.map(|(zone_id, qname_wire, qname_len)| FastPathHit {
+            zone_id,
+            qname_wire,
+            qname_len,
+            src_ip,
+        });
+        (outcome, hit)
+    }
+
+    fn try_answer_inner(
+        &self,
+        query: &[u8],
+        out: &mut [u8],
+        server_max_payload: u16,
+        has_nsid: bool,
+    ) -> (FastPathOutcome, Option<(u64, [u8; MAX_WIRE_NAME_LEN], u8)>) {
         if query.len() < DNS_HEADER_LEN {
-            return FastPathOutcome::Drop;
+            return (FastPathOutcome::Drop, None);
         }
 
         let flags0 = query[2];
         let flags1 = query[3];
         // QR == 1 -> drop reflected responses.
         if (flags0 & 0x80) != 0 {
-            return FastPathOutcome::Drop;
+            return (FastPathOutcome::Drop, None);
         }
         // Only handle standard query (OPCODE == 0), TC == 0, Z == 0.
         if (flags0 & 0x78) != 0 || (flags0 & 0x02) != 0 {
-            return FastPathOutcome::Fallback;
+            return (FastPathOutcome::Fallback, None);
         }
 
         let qdcount = u16::from_be_bytes([query[4], query[5]]);
@@ -115,7 +251,7 @@ impl FastTable {
         let arcount = u16::from_be_bytes([query[10], query[11]]);
 
         if qdcount != 1 || ancount != 0 || nscount != 0 || arcount > 1 {
-            return FastPathOutcome::Fallback;
+            return (FastPathOutcome::Fallback, None);
         }
 
         // Parse and lowercase QNAME into a stack buffer with key prefix space.
@@ -123,32 +259,35 @@ impl FastTable {
         let Some((qname_len, question_end)) =
             parse_qname_lower(query, DNS_HEADER_LEN, &mut key_buf[KEY_PREFIX_LEN..])
         else {
-            return FastPathOutcome::Fallback;
+            return (FastPathOutcome::Fallback, None);
         };
 
         if query.len() < question_end + 4 {
-            return FastPathOutcome::Fallback;
+            return (FastPathOutcome::Fallback, None);
         }
         let qtype_bytes = [query[question_end], query[question_end + 1]];
         let qclass_bytes = [query[question_end + 2], query[question_end + 3]];
         let qclass = u16::from_be_bytes(qclass_bytes);
         if qclass != CLASS_IN {
-            return FastPathOutcome::Fallback;
+            return (FastPathOutcome::Fallback, None);
         }
         let qend = question_end + 4;
 
         // Inspect optional EDNS0 OPT record (only plain version=0, DO=0, rdlen=0 allowed here).
         let (has_edns, edns_limit) = if arcount == 1 {
             if has_nsid {
-                return FastPathOutcome::Fallback;
+                return (FastPathOutcome::Fallback, None);
             }
             let Some(client_max) = parse_plain_edns(query, qend) else {
-                return FastPathOutcome::Fallback;
+                return (FastPathOutcome::Fallback, None);
             };
-            (true, usize::from(client_max.min(server_max_payload)).max(CLASSIC_UDP_LIMIT))
+            (
+                true,
+                usize::from(client_max.min(server_max_payload)).max(CLASSIC_UDP_LIMIT),
+            )
         } else {
             if qend != query.len() {
-                return FastPathOutcome::Fallback;
+                return (FastPathOutcome::Fallback, None);
             }
             (false, CLASSIC_UDP_LIMIT)
         };
@@ -158,7 +297,7 @@ impl FastTable {
         let key_slice = &key_buf[..KEY_PREFIX_LEN + qname_len];
 
         let Some(answer) = self.get(key_slice) else {
-            return FastPathOutcome::Fallback;
+            return (FastPathOutcome::Fallback, None);
         };
 
         let question_slice = &query[DNS_HEADER_LEN..qend];
@@ -168,11 +307,11 @@ impl FastTable {
             .and_then(|n| n.checked_add(answer.sections.len()))
             .and_then(|n| n.checked_add(opt_len))
         else {
-            return FastPathOutcome::Fallback;
+            return (FastPathOutcome::Fallback, None);
         };
 
         if total_len > edns_limit || total_len > out.len() {
-            return FastPathOutcome::Fallback;
+            return (FastPathOutcome::Fallback, None);
         }
 
         // Copy query ID and write authoritative NoError response flags.
@@ -210,7 +349,12 @@ impl FastTable {
             cursor += EMPTY_OPT_LEN;
         }
 
-        FastPathOutcome::Replied(cursor)
+        let mut qname_wire = [0u8; MAX_WIRE_NAME_LEN];
+        qname_wire[..qname_len].copy_from_slice(&key_buf[KEY_PREFIX_LEN..KEY_PREFIX_LEN + qname_len]);
+        (
+            FastPathOutcome::Replied(cursor),
+            Some((answer.zone_id, qname_wire, qname_len as u8)),
+        )
     }
 }
 
@@ -234,6 +378,17 @@ impl FastTableBuilder {
     /// - wildcard owner names (`*.example.com.`);
     /// - record types outside `{A, AAAA, NS, TXT, MX, PTR, SOA, SRV, CAA}`.
     pub fn insert_zone(&mut self, origin: &LowerName, rrsets: &[Arc<RecordSet>]) {
+        self.insert_zone_with_id(0, origin, rrsets);
+    }
+
+    /// Same as [`Self::insert_zone`], tagging each inserted entry with `zone_id` for fast-path
+    /// logging callbacks.
+    pub fn insert_zone_with_id(
+        &mut self,
+        zone_id: u64,
+        origin: &LowerName,
+        rrsets: &[Arc<RecordSet>],
+    ) {
         let mut delegations: Vec<LowerName> = Vec::new();
         let mut soa_names: HashSet<LowerName> = HashSet::new();
         let mut alias_names: HashSet<LowerName> = HashSet::new();
@@ -284,7 +439,7 @@ impl FastTableBuilder {
                 continue;
             }
 
-            let Some(answer) = encode_rrset_answer(rrset) else {
+            let Some(answer) = encode_rrset_answer(rrset, zone_id) else {
                 continue;
             };
             let Some(key) = encode_key(&lower, rtype, CLASS_IN) else {
@@ -335,7 +490,7 @@ fn encode_key(name: &LowerName, rtype: RecordType, class: u16) -> Option<Box<[u8
     Some(key.into_boxed_slice())
 }
 
-fn encode_rrset_answer(rrset: &RecordSet) -> Option<FastAnswer> {
+fn encode_rrset_answer(rrset: &RecordSet, zone_id: u64) -> Option<FastAnswer> {
     let rtype = u16::from(rrset.record_type());
     let ttl = rrset.ttl();
     let mut sections = Vec::with_capacity(128);
@@ -367,6 +522,7 @@ fn encode_rrset_answer(rrset: &RecordSet) -> Option<FastAnswer> {
     Some(FastAnswer {
         sections: sections.into_boxed_slice(),
         answer_count: count,
+        zone_id,
     })
 }
 
@@ -672,5 +828,48 @@ mod tests {
         builder.insert_zone(&origin, &[Arc::new(lined), Arc::new(weighted)]);
         let table = builder.build();
         assert!(table.is_empty());
+    }
+
+    #[test]
+    fn reloader_and_hit_callback_metadata() {
+        let origin = LowerName::from(Name::from_str("example.com.").unwrap());
+        let mut b1 = FastTableBuilder::new();
+        b1.insert_zone_with_id(
+            42,
+            &origin,
+            &[make_rrset(
+                "hot.example.com.",
+                RecordType::A,
+                60,
+                RData::A(A(Ipv4Addr::new(192, 0, 2, 7))),
+            )],
+        );
+        let reloader = FastTableReloader::new(Arc::new(b1.build()));
+        let (v1, t1) = reloader.current();
+
+        let mut q = Message::query();
+        q.add_query(Query::new(
+            Name::from_str("HoT.eXaMpLe.CoM.").unwrap(),
+            RecordType::A,
+        ));
+        let qbytes = q.to_bytes().unwrap();
+        let mut out = [0u8; 2048];
+        let (FastPathOutcome::Replied(_), Some(hit)) = t1.try_answer_with_hit(
+            &qbytes,
+            &mut out,
+            1232,
+            false,
+            std::net::IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
+        ) else {
+            panic!("expected hit");
+        };
+        assert_eq!(hit.zone_id, 42);
+        assert_eq!(hit.qname_to_string(), "hot.example.com.");
+
+        // Hot-reload with an empty table bumps version and updates lookup.
+        reloader.update(Arc::new(FastTable::default()));
+        let (v2, t2) = reloader.current();
+        assert!(v2 > v1);
+        assert!(t2.is_empty());
     }
 }

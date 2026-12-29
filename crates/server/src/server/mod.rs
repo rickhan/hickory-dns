@@ -75,7 +75,10 @@ pub mod xdp;
 #[cfg(all(target_os = "linux", feature = "xdp"))]
 pub use xdp::Xdp;
 #[cfg(feature = "xdp")]
-pub use xdp::{FastTable, FastTableBuilder, XdpConfig, XdpMode, XdpSocketMode};
+pub use xdp::{
+    FastPathHit, FastPathHitCallback, FastTable, FastTableBuilder, FastTableReloader, XdpConfig,
+    XdpMode, XdpSocketMode,
+};
 
 // TODO, would be nice to have a Slab for buffers here...
 /// A Futures based implementation of a DNS server

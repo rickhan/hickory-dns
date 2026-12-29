@@ -31,9 +31,16 @@ const IFLA_XDP_FD: u16 = 1;
 const IFLA_XDP_FLAGS: u16 = 3;
 const NLA_F_NESTED: u16 = 1 << 15;
 
+pub(crate) const XDP_FLAGS_UPDATE_IF_NOEXIST: u32 = 1 << 0;
 pub(crate) const XDP_FLAGS_SKB_MODE: u32 = 1 << 1;
 pub(crate) const XDP_FLAGS_DRV_MODE: u32 = 1 << 2;
 pub(crate) const XDP_FLAGS_HW_MODE: u32 = 1 << 3;
+const XDP_FLAGS_MODES: u32 = XDP_FLAGS_SKB_MODE | XDP_FLAGS_DRV_MODE | XDP_FLAGS_HW_MODE;
+
+/// Returns `true` when attaching failed because another XDP program is already attached.
+pub(crate) fn is_already_attached_error(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(libc::EBUSY) || err.kind() == io::ErrorKind::AlreadyExists
+}
 
 // AF_XDP socket constants (from linux/if_xdp.h).
 const AF_XDP: libc::c_int = libc::AF_XDP;
@@ -323,10 +330,11 @@ impl XdpAttachment {
 
 impl Drop for XdpAttachment {
     fn drop(&mut self) {
-        if let Err(error) = set_xdp_fd(self.ifindex, -1, self.flags) {
+        let detach_flags = self.flags & XDP_FLAGS_MODES;
+        if let Err(error) = set_xdp_fd(self.ifindex, -1, detach_flags) {
             warn!(
                 ifindex = self.ifindex,
-                flags = self.flags,
+                flags = detach_flags,
                 %error,
                 "failed to detach XDP program on shutdown"
             );

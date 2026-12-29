@@ -50,7 +50,15 @@ use crate::{
     server::{RequestHandler, SealedTransport, ServerContext, sanitize_src_address},
 };
 
-pub use fast_table::{FastAnswer, FastPathOutcome, FastTable, FastTableBuilder};
+pub use fast_table::{FastAnswer, FastPathHit, FastPathOutcome, FastTable, FastTableBuilder, FastTableReloader};
+
+/// Callback invoked directly on the `AF_XDP` worker thread after a fast-path reply is encoded.
+///
+/// Implementations should be fast and non-blocking (e.g., `try_send` to a bounded channel).
+pub type FastPathHitCallback = Arc<dyn Fn(&FastPathHit) + Send + Sync + 'static>;
+
+#[cfg(not(target_os = "linux"))]
+use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use self::{
@@ -58,9 +66,10 @@ use self::{
     fast_table::FastPathOutcome as Fpo,
     packet::{ParsedUdpPacket, finalize_udp_reply, parse_udp_packet, write_udp_reply},
     sys::{
-        XDP_COPY, XDP_FLAGS_DRV_MODE, XDP_FLAGS_HW_MODE, XDP_FLAGS_SKB_MODE, XDP_ZEROCOPY,
-        XdpAttachment, XskSocket, create_xsk_map, if_nametoindex, load_xdp_prog,
-        pin_current_thread_to_cpu, set_xdp_fd, update_xsk_map,
+        XDP_COPY, XDP_FLAGS_DRV_MODE, XDP_FLAGS_HW_MODE, XDP_FLAGS_SKB_MODE,
+        XDP_FLAGS_UPDATE_IF_NOEXIST, XDP_ZEROCOPY, XdpAttachment, XskSocket, create_xsk_map,
+        if_nametoindex, is_already_attached_error, load_xdp_prog, pin_current_thread_to_cpu,
+        set_xdp_fd, update_xsk_map,
     },
 };
 
@@ -131,6 +140,9 @@ pub struct XdpConfig {
     pub poll_timeout_ms: i32,
     /// Whether to pin queue worker threads to CPU cores.
     pub pin_threads: bool,
+    /// If `false` (the default), attach with `XDP_FLAGS_UPDATE_IF_NOEXIST` so an existing XDP
+    /// program on the interface is never overwritten (`Xdp::new` returns `EBUSY` instead).
+    pub replace_existing: bool,
 }
 
 impl XdpConfig {
@@ -153,6 +165,7 @@ impl XdpConfig {
             max_concurrent_fallback: 256,
             poll_timeout_ms: 50,
             pin_threads: true,
+            replace_existing: false,
         }
     }
 
@@ -239,6 +252,8 @@ pub struct Xdp {
     attachment: Arc<XdpAttachment>,
     sockets: Vec<(u32, XskSocket)>,
     fast_table: Option<Arc<FastTable>>,
+    reloader: Option<FastTableReloader>,
+    on_fast_hit: Option<FastPathHitCallback>,
 }
 
 #[cfg(target_os = "linux")]
@@ -272,14 +287,24 @@ impl Xdp {
         );
         let prog = load_xdp_prog(&insns, "hickory_xdp")?;
 
+        let noexist = if config.replace_existing {
+            0
+        } else {
+            XDP_FLAGS_UPDATE_IF_NOEXIST
+        };
+
         let attach_flags = match config.mode {
-            XdpMode::Auto => match set_xdp_fd(ifindex, prog.as_raw(), XDP_FLAGS_DRV_MODE) {
+            XdpMode::Auto => match set_xdp_fd(ifindex, prog.as_raw(), XDP_FLAGS_DRV_MODE | noexist)
+            {
                 Ok(()) => {
                     info!(
                         interface = %config.interface,
                         "attached XDP program in native (drv) mode"
                     );
-                    XDP_FLAGS_DRV_MODE
+                    XDP_FLAGS_DRV_MODE | noexist
+                }
+                Err(drv_err) if is_already_attached_error(&drv_err) => {
+                    return Err(drv_err);
                 }
                 Err(drv_err) => {
                     warn!(
@@ -287,25 +312,25 @@ impl Xdp {
                         %drv_err,
                         "native XDP attach failed, falling back to generic (skb) mode"
                     );
-                    set_xdp_fd(ifindex, prog.as_raw(), XDP_FLAGS_SKB_MODE)?;
+                    set_xdp_fd(ifindex, prog.as_raw(), XDP_FLAGS_SKB_MODE | noexist)?;
                     info!(
                         interface = %config.interface,
                         "attached XDP program in generic (skb) mode"
                     );
-                    XDP_FLAGS_SKB_MODE
+                    XDP_FLAGS_SKB_MODE | noexist
                 }
             },
             XdpMode::Skb => {
-                set_xdp_fd(ifindex, prog.as_raw(), XDP_FLAGS_SKB_MODE)?;
-                XDP_FLAGS_SKB_MODE
+                set_xdp_fd(ifindex, prog.as_raw(), XDP_FLAGS_SKB_MODE | noexist)?;
+                XDP_FLAGS_SKB_MODE | noexist
             }
             XdpMode::Native => {
-                set_xdp_fd(ifindex, prog.as_raw(), XDP_FLAGS_DRV_MODE)?;
-                XDP_FLAGS_DRV_MODE
+                set_xdp_fd(ifindex, prog.as_raw(), XDP_FLAGS_DRV_MODE | noexist)?;
+                XDP_FLAGS_DRV_MODE | noexist
             }
             XdpMode::Hw => {
-                set_xdp_fd(ifindex, prog.as_raw(), XDP_FLAGS_HW_MODE)?;
-                XDP_FLAGS_HW_MODE
+                set_xdp_fd(ifindex, prog.as_raw(), XDP_FLAGS_HW_MODE | noexist)?;
+                XDP_FLAGS_HW_MODE | noexist
             }
         };
 
@@ -356,7 +381,15 @@ impl Xdp {
             attachment,
             sockets,
             fast_table: None,
+            reloader: None,
+            on_fast_hit: None,
         })
+    }
+
+    /// Returns `true` if `err` indicates that another XDP program is already attached to the
+    /// interface (`EBUSY` / `AlreadyExists`).
+    pub fn is_already_attached(err: &io::Error) -> bool {
+        is_already_attached_error(err)
     }
 
     /// Overrides the pre-encoded authoritative [`FastTable`] used on the same-thread fast path.
@@ -365,6 +398,21 @@ impl Xdp {
     /// zones from the server's `RequestHandler` (`Catalog`).
     pub fn with_fast_table(mut self, table: Arc<FastTable>) -> Self {
         self.fast_table = Some(table);
+        self
+    }
+
+    /// Attaches a hot-reload handle so live zone updates can swap the [`FastTable`] across all
+    /// CPU-pinned worker threads without restarting the server.
+    pub fn with_fast_table_reloader(mut self, reloader: FastTableReloader) -> Self {
+        self.reloader = Some(reloader);
+        self
+    }
+
+    /// Registers a non-blocking callback invoked on the worker thread for every fast-path reply
+    /// (for example, pushing visit log events into a bounded channel for background syslog
+    /// reporting).
+    pub fn with_fast_hit_callback(mut self, callback: FastPathHitCallback) -> Self {
+        self.on_fast_hit = Some(callback);
         self
     }
 }
@@ -384,19 +432,30 @@ impl SealedTransport for Xdp {
             attachment,
             sockets,
             fast_table,
+            reloader,
+            on_fast_hit,
         } = self;
 
-        let fast_table = match fast_table {
-            Some(table) => table,
-            None => cx.handler.xdp_fast_table().await.unwrap_or_default(),
+        let reloader = match reloader {
+            Some(r) => r,
+            None => {
+                let initial = match fast_table {
+                    Some(table) => table,
+                    None => cx.handler.xdp_fast_table().await.unwrap_or_default(),
+                };
+                FastTableReloader::new(initial)
+            }
         };
+        let (init_version, init_table) = reloader.current();
 
         info!(
             interface = %config.interface,
-            fast_table_entries = fast_table.len(),
+            fast_table_version = init_version,
+            fast_table_entries = init_table.len(),
             pin_threads = config.pin_threads,
             "starting AF_XDP queue workers"
         );
+        drop(init_table);
 
         if usize::from(cx.max_payload_size) + 70 > config.frame_size as usize {
             warn!(
@@ -425,7 +484,8 @@ impl SealedTransport for Xdp {
                 None
             };
             let cx = cx.clone();
-            let fast_table = fast_table.clone();
+            let reloader = reloader.clone();
+            let on_fast_hit = on_fast_hit.clone();
             let config = config.clone();
             let rt_handle = rt_handle.clone();
             let err_tx = err_tx.clone();
@@ -443,7 +503,9 @@ impl SealedTransport for Xdp {
                         }
                     }
 
-                    if let Err(err) = run_queue_worker(queue_id, xsk, cx, fast_table, config, rt_handle) {
+                    if let Err(err) =
+                        run_queue_worker(queue_id, xsk, cx, reloader, on_fast_hit, config, rt_handle)
+                    {
                         error!(queue_id, %err, "AF_XDP worker exited with error");
                         let _ = err_tx.blocking_send(err);
                     }
@@ -488,10 +550,12 @@ fn run_queue_worker<T: RequestHandler>(
     queue_id: u32,
     mut xsk: XskSocket,
     cx: Arc<ServerContext<T>>,
-    fast_table: Arc<FastTable>,
+    reloader: FastTableReloader,
+    on_fast_hit: Option<FastPathHitCallback>,
     config: XdpConfig,
     rt_handle: Handle,
 ) -> io::Result<()> {
+    let (mut local_table_version, mut local_table) = reloader.current();
     let frame_count = config.frame_count as usize;
     let frame_size = xsk.frame_size();
     let mut free_pool: Vec<u64> = (0..frame_count).map(|i| (i * frame_size) as u64).collect();
@@ -559,7 +623,21 @@ fn run_queue_worker<T: RequestHandler>(
             }
         }
 
-        // 4. Consume RX batch and execute same-thread fast path.
+        // 4. Refresh FastTable pointer if a hot reload bumped the version (single atomic load).
+        let current_version = reloader.version();
+        if current_version != local_table_version {
+            let (ver, tbl) = reloader.current();
+            local_table_version = ver;
+            local_table = tbl;
+            debug!(
+                queue_id,
+                fast_table_version = local_table_version,
+                fast_table_entries = local_table.len(),
+                "reloaded AF_XDP FastTable"
+            );
+        }
+
+        // 5. Consume RX batch and execute same-thread fast path.
         rx_batch.clear();
         let rx_count = xsk.pop_rx(&mut rx_batch, config.batch_size);
         if rx_count > 0 {
@@ -611,13 +689,30 @@ fn run_queue_worker<T: RequestHandler>(
 
                 if let Some(query_bytes) = query_slice_opt {
                     let out_slice = &mut frame[req.payload_offset..];
-                    match fast_table.try_answer(query_bytes, out_slice, max_payload, has_nsid) {
+                    let (outcome, hit_opt) = if on_fast_hit.is_some() {
+                        local_table.try_answer_with_hit(
+                            query_bytes,
+                            out_slice,
+                            max_payload,
+                            has_nsid,
+                            req.src_addr.ip(),
+                        )
+                    } else {
+                        (
+                            local_table.try_answer(query_bytes, out_slice, max_payload, has_nsid),
+                            None,
+                        )
+                    };
+                    match outcome {
                         Fpo::Replied(dns_len) => {
                             let udp_len = (packet::UDP_HDR_LEN + dns_len) as u16;
                             if let Some(total_len) =
                                 finalize_udp_reply(frame, &req, dns_len, udp_len)
                             {
                                 fast_hits += 1;
+                                if let (Some(cb), Some(hit)) = (on_fast_hit.as_ref(), hit_opt.as_ref()) {
+                                    cb(hit);
+                                }
                                 let total_u32 = total_len as u32;
                                 if xsk.push_tx(desc.addr, total_u32) {
                                     tx_pushed += 1;
