@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::{iter::Chain, slice::Iter};
 use tracing::{info, warn};
 
-use crate::rr::{DNSClass, Name, RData, Record, RecordType};
+use crate::rr::{DNSClass, LineInfo, Name, RData, Record, RecordType};
 
 /// Set of resource records associated to a name and type
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +22,8 @@ pub struct RecordSet {
     records: Vec<Record>,
     rrsigs: Vec<Record>,
     serial: u32, // serial number at which this record was modified
+    has_line_info: bool,
+    has_default: bool,
 }
 
 impl RecordSet {
@@ -47,6 +49,8 @@ impl RecordSet {
             records: Vec::new(),
             rrsigs: Vec::new(),
             serial,
+            has_line_info: false,
+            has_default: false,
         }
     }
 
@@ -71,6 +75,8 @@ impl RecordSet {
             records: Vec::new(),
             rrsigs: Vec::new(),
             serial: 0,
+            has_default: false,
+            has_line_info: false,
         }
     }
 
@@ -242,6 +248,46 @@ impl RecordSet {
         self.insert(record, 0)
     }
 
+    /// creates a new Record as part of this RecordSet, adding the associated RData and lines
+    pub fn add_rdata_line(&mut self, rdata: RData, line: Option<LineInfo>) -> bool {
+        debug_assert_eq!(self.record_type, rdata.record_type());
+        let mut record = Record::from_rdata(self.name.clone(), self.ttl, rdata);
+        record.set_line(line);
+        self.insert(record, 0)
+    }
+
+    /// creates a new Record as part of this RecordSet, adding the associated weight
+    pub fn add_rdata_weight(&mut self, rdata: RData, weight: u32) -> bool {
+        debug_assert_eq!(self.record_type, rdata.record_type());
+        let mut record = Record::from_rdata(self.name.clone(), self.ttl, rdata);
+        record.set_weight(weight);
+        self.insert(record, 0)
+    }
+
+    /// creates a new Record as part of this RecordSet, adding the associated RData and lines and weight
+    pub fn add_rdata_line_weight(
+        &mut self,
+        rdata: RData,
+        line: Option<LineInfo>,
+        weight: u32,
+    ) -> bool {
+        debug_assert_eq!(self.record_type, rdata.record_type());
+        let mut record = Record::from_rdata(self.name.clone(), self.ttl, rdata);
+        record.set_line(line).set_weight(weight);
+        self.insert(record, 0)
+    }
+
+    /// accumlative record weight
+    pub fn fix_record_weight(&mut self) {
+        let mut weight = 0;
+        for r in &mut self.records {
+            let w = r.weight();
+            if w > 0 {
+                weight += w;
+                r.set_weight(weight);
+            }
+        }
+    }
     /// Inserts a new Resource Record into the Set.
     ///
     /// If the record is inserted, the ttl for the most recent record will be used for the ttl of
@@ -346,10 +392,11 @@ impl RecordSet {
             //   the same owner name; in fact, the two can be used cooperatively to
             //   redirect both the owner name address records (via ANAME) and
             //   everything under it (via DNAME).
-            RecordType::CNAME | RecordType::ANAME => {
-                assert!(self.records.len() <= 1);
-                self.records.clear();
-            }
+            // NOTE: 有了线路信息，允许同一个host下，有多个cname，前提是线路不同
+            // RecordType::CNAME | RecordType::ANAME => {
+            //     assert!(self.records.len() <= 1);
+            //     self.records.clear();
+            // }
             _ => (),
         }
 
@@ -358,7 +405,7 @@ impl RecordSet {
             .records
             .iter()
             .enumerate()
-            .filter(|&(_, rr)| rr.data == record.data)
+            .filter(|&(_, rr)| rr.data == record.data && rr.line_info == record.line_info)
             .map(|(i, _)| i)
             .collect::<Vec<usize>>();
 
@@ -381,8 +428,12 @@ impl RecordSet {
             self.ttl = record.ttl;
             self.updated(serial);
             self.records.push(record);
+            self.has_default = self.records.iter().any(|f| f.line_info().is_none());
+            self.has_line_info = self.records.iter().any(|f| f.line_info().is_some());
             true
         } else {
+            self.has_default = self.records.iter().any(|f| f.line_info().is_none());
+            self.has_line_info = self.records.iter().any(|f| f.line_info().is_some());
             replaced
         }
     }
@@ -431,10 +482,32 @@ impl RecordSet {
 
         removed
     }
+
+    /// Has line info for this record set
+    pub fn has_line_info(&self) -> bool {
+        self.has_line_info
+    }
+
+    /// Has default line info for this record set
+    pub fn has_default(&self) -> bool {
+        self.has_default
+    }
+
+    /// Number of records in this record set
+    pub fn records_num(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Whether any record in this record set has weight > 0
+    pub fn has_weight(&self) -> bool {
+        self.records.iter().any(|f| f.weight > 0)
+    }
 }
 
 impl From<Record> for RecordSet {
     fn from(record: Record) -> Self {
+        let has_default = record.line_info().is_none();
+        let has_line = record.line_info().is_some();
         Self {
             name: record.name.clone(),
             record_type: record.record_type(),
@@ -443,6 +516,8 @@ impl From<Record> for RecordSet {
             records: vec![record],
             rrsigs: vec![],
             serial: 0,
+            has_default,
+            has_line_info: has_line,
         }
     }
 }

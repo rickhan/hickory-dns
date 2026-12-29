@@ -1290,7 +1290,8 @@ async fn test_journal() {
 
     // that record should have been recorded... let's reload the journal and see if we get it.
     let in_memory = InMemoryZoneHandler::empty(
-        handler.origin().clone().into(),
+        0,
+            handler.origin().clone().into(),
         AxfrPolicy::Deny,
         #[cfg(feature = "__dnssec")]
         Some(NxProofKind::Nsec),
@@ -1347,7 +1348,8 @@ async fn test_recovery() {
         .as_ref()
         .expect("test should have associated journal");
     let in_memory = InMemoryZoneHandler::empty(
-        handler.origin().clone().into(),
+        0,
+            handler.origin().clone().into(),
         AxfrPolicy::Deny,
         #[cfg(feature = "__dnssec")]
         Some(NxProofKind::Nsec),

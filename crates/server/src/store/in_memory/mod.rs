@@ -30,13 +30,13 @@ use crate::{
     net::runtime::{RuntimeProvider, TokioRuntimeProvider},
     proto::{
         op::ResponseCode,
-        rr::{DNSClass, LowerName, Name, RData, Record, RecordSet, RecordType, RrKey},
+        rr::{DNSClass, LineInfo, LowerName, Name, RData, Record, RecordSet, RecordType, RrKey},
         serialize::txt::Parser,
     },
     server::Request,
     zone_handler::{
-        AuthLookup, AxfrPolicy, AxfrRecords, LookupControlFlow, LookupError, LookupOptions,
-        LookupRecords, ZoneHandler, ZoneTransfer, ZoneType,
+        AuthLookup, AxfrPolicy, AxfrRecords, FakeLocationInfo, IpLocationInfo, LookupControlFlow,
+        LookupError, LookupOptions, LookupRecords, ZoneHandler, ZoneTransfer, ZoneType,
     },
 };
 use anyhow::Context;
@@ -63,6 +63,7 @@ pub struct InMemoryZoneHandler<P = TokioRuntimeProvider> {
     #[cfg(feature = "__dnssec")]
     nx_proof_kind: Option<NxProofKind>,
     _phantom: PhantomData<P>,
+    zone_id: u64,
 }
 
 impl<P: RuntimeProvider + Send + Sync> InMemoryZoneHandler<P> {
@@ -81,12 +82,14 @@ impl<P: RuntimeProvider + Send + Sync> InMemoryZoneHandler<P> {
     ///
     /// The new `ZoneHandler`.
     pub fn new(
+        zone_id: u64,
         origin: Name,
         records: BTreeMap<RrKey, RecordSet>,
         axfr_policy: AxfrPolicy,
         #[cfg(feature = "__dnssec")] nx_proof_kind: Option<NxProofKind>,
     ) -> anyhow::Result<Self> {
         let mut this = Self::empty(
+            zone_id,
             origin.clone(),
             axfr_policy,
             #[cfg(feature = "__dnssec")]
@@ -129,11 +132,13 @@ impl<P: RuntimeProvider + Send + Sync> InMemoryZoneHandler<P> {
     ///
     /// This is an invalid zone, SOA must be added
     pub fn empty(
+        zone_id: u64,
         origin: Name,
         axfr_policy: AxfrPolicy,
         #[cfg(feature = "__dnssec")] nx_proof_kind: Option<NxProofKind>,
     ) -> Self {
         Self {
+            zone_id,
             origin: LowerName::new(&origin),
             class: DNSClass::IN,
             axfr_policy,
@@ -144,6 +149,11 @@ impl<P: RuntimeProvider + Send + Sync> InMemoryZoneHandler<P> {
 
             _phantom: PhantomData,
         }
+    }
+
+    /// Returns the zone identifier.
+    pub fn id(&self) -> u64 {
+        self.zone_id
     }
 
     /// The DNSClass of this zone
@@ -332,8 +342,9 @@ impl<P: RuntimeProvider + Send + Sync> ZoneHandler for InMemoryZoneHandler<P> {
         &self,
         name: &LowerName,
         mut query_type: RecordType,
-        _request: Option<&Request>,
+        request: Option<&Request>,
         lookup_options: LookupOptions,
+        ip_loc: &dyn IpLocationInfo,
     ) -> LookupControlFlow<AuthLookup> {
         let inner = self.inner.read().await;
 
@@ -347,18 +358,33 @@ impl<P: RuntimeProvider + Send + Sync> ZoneHandler for InMemoryZoneHandler<P> {
             query_type = inner.replace_any(name);
         }
 
-        let answer = inner.inner_lookup(name, query_type, lookup_options);
+        let client_ip = request.map_or_else(|| "0.0.0.0".to_owned(), |r| r.src().ip().to_string());
+        let client_loc = ip_loc.find_ip(&client_ip);
+
+        let answer = inner
+            .inner_lookup(name, query_type, lookup_options, self.origin(), &client_loc)
+            .map(|rrset| filter_recordset_by_location(rrset, &client_loc))
+            .map(filter_recordset_by_weight);
 
         // CNAME chasing: when the answer is a CNAME and the query was for a
         // different type, restart the lookup at the canonical name and collect
         // the full chain into the ANSWER section (RFC 1034 §3.6.2).
         let (answer, cname_chain) = match answer {
             Some(a) if a.record_type() == RecordType::CNAME && query_type != RecordType::CNAME => {
-                let (chain, unresolved_target) =
-                    inner.chase_cnames(name, a, query_type, lookup_options);
-                // The terminal record drives additional section processing.
-                // If the chain ends in a non-CNAME record, use it; otherwise
-                // there is no terminal record to process.
+                let (chain, unresolved_target) = inner.chase_cnames(
+                    name,
+                    a,
+                    query_type,
+                    lookup_options,
+                    self.origin(),
+                    &client_loc,
+                );
+                let chain = chain
+                    .into_iter()
+                    .map(|rrset| filter_recordset_by_location(rrset, &client_loc))
+                    .map(filter_recordset_by_weight)
+                    .filter(|rrset| !rrset.is_empty())
+                    .collect::<Vec<_>>();
                 let terminal = chain
                     .last()
                     .filter(|rr| rr.record_type() != RecordType::CNAME)
@@ -382,8 +408,31 @@ impl<P: RuntimeProvider + Send + Sync> ZoneHandler for InMemoryZoneHandler<P> {
 
             let (search_name, search_type) = maybe_next_name(a, query_type)?;
             inner
-                .additional_search(name, query_type, search_name, search_type, lookup_options)
-                .map(|adds| (adds, search_type))
+                .additional_search(
+                    name,
+                    query_type,
+                    search_name,
+                    search_type,
+                    lookup_options,
+                    self.origin(),
+                    &client_loc,
+                )
+                .map(|record_sets| {
+                    let record_sets = if record_sets.iter().any(|f| f.has_line_info()) {
+                        record_sets
+                            .into_iter()
+                            .map(|r| filter_by_line(r, &client_loc))
+                            .filter(|f| !f.is_empty())
+                            .collect::<Vec<_>>()
+                    } else {
+                        record_sets
+                    };
+                    let record_sets = record_sets
+                        .into_iter()
+                        .map(filter_recordset_by_weight)
+                        .collect::<Vec<_>>();
+                    (record_sets, search_type)
+                })
         });
 
         // if the chain started with an ANAME, take the A or AAAA record from the list
@@ -498,6 +547,7 @@ impl<P: RuntimeProvider + Send + Sync> ZoneHandler for InMemoryZoneHandler<P> {
         &self,
         request: &Request,
         lookup_options: LookupOptions,
+        ip_loc: &dyn IpLocationInfo,
     ) -> (LookupControlFlow<AuthLookup>, Option<TSigResponseContext>) {
         let query = request.query();
         debug!(?query, "searching InMemoryZoneHandler");
@@ -507,6 +557,17 @@ impl<P: RuntimeProvider + Send + Sync> ZoneHandler for InMemoryZoneHandler<P> {
 
         // perform the actual lookup
         match record_type {
+            RecordType::SOA => (
+                self.lookup(
+                    self.origin(),
+                    record_type,
+                    Some(request),
+                    lookup_options,
+                    ip_loc,
+                )
+                .await,
+                None,
+            ),
             RecordType::AXFR => (
                 LookupControlFlow::Break(Err(LookupError::NetError(
                     "AXFR must be handled with ZoneHandler::zone_transfer()".into(),
@@ -515,7 +576,7 @@ impl<P: RuntimeProvider + Send + Sync> ZoneHandler for InMemoryZoneHandler<P> {
             ),
             // A standard Lookup path
             _ => (
-                self.lookup(lookup_name, record_type, Some(request), lookup_options)
+                self.lookup(lookup_name, record_type, Some(request), lookup_options, ip_loc)
                     .await,
                 None,
             ),
@@ -539,7 +600,13 @@ impl<P: RuntimeProvider + Send + Sync> ZoneHandler for InMemoryZoneHandler<P> {
             }
         }
 
-        let future = self.lookup(self.origin(), RecordType::SOA, None, lookup_options);
+        let future = self.lookup(
+            self.origin(),
+            RecordType::SOA,
+            None,
+            lookup_options,
+            &FakeLocationInfo,
+        );
         let start_soa = if let LookupControlFlow::Continue(Ok(res)) = future.await {
             res.unwrap_records()
         } else {
@@ -551,6 +618,7 @@ impl<P: RuntimeProvider + Send + Sync> ZoneHandler for InMemoryZoneHandler<P> {
             RecordType::SOA,
             None,
             LookupOptions::default(),
+            &FakeLocationInfo,
         );
         let end_soa = if let LookupControlFlow::Continue(Ok(res)) = future.await {
             res.unwrap_records()
@@ -769,6 +837,7 @@ mod tests {
         let sibling = Name::from_str("ns2.example.com.").unwrap();
 
         let mut handler = InMemoryZoneHandler::<TokioRuntimeProvider>::empty(
+            0,
             origin.clone(),
             AxfrPolicy::Deny,
             #[cfg(feature = "__dnssec")]
@@ -828,7 +897,13 @@ mod tests {
 
         let query = LowerName::from(Name::from_str("www.sub.example.com.").unwrap());
         let LookupControlFlow::Continue(Ok(mut lookup)) = handler
-            .lookup(&query, RecordType::A, None, LookupOptions::default())
+            .lookup(
+                &query,
+                RecordType::A,
+                None,
+                LookupOptions::default(),
+                &FakeLocationInfo,
+            )
             .await
         else {
             panic!("referral lookup failed");
@@ -852,5 +927,278 @@ mod tests {
                 (sibling, RecordType::A),
             ]
         );
+    }
+
+    struct MapLocationInfo {
+        loc: Option<LineInfo>,
+    }
+
+    impl IpLocationInfo for MapLocationInfo {
+        fn find_ip(&self, _ip: &str) -> Option<LineInfo> {
+            self.loc.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_line_routing_and_root_cname() {
+        let origin = Name::from_str("example.com.").unwrap();
+        let mut handler =
+            InMemoryZoneHandler::<TokioRuntimeProvider>::empty(7, origin.clone(), AxfrPolicy::Deny, #[cfg(feature = "__dnssec")] None);
+        assert_eq!(handler.id(), 7);
+
+        handler.upsert_mut(
+            Record::from_rdata(
+                origin.clone(),
+                300,
+                RData::SOA(SOA::new(
+                    Name::from_str("ns1.example.com.").unwrap(),
+                    Name::from_str("admin.example.com.").unwrap(),
+                    1,
+                    3600,
+                    600,
+                    86400,
+                    60,
+                )),
+            ),
+            1,
+        );
+
+        let mut default_a = Record::from_rdata(
+            origin.clone(),
+            60,
+            RData::A(A::new(192, 0, 2, 1)),
+        );
+        default_a.set_line(None);
+        handler.upsert_mut(default_a, 1);
+
+        let mut cn_cname = Record::from_rdata(
+            origin.clone(),
+            60,
+            RData::CNAME(crate::proto::rr::rdata::CNAME(
+                Name::from_str("cdn.example.com.").unwrap(),
+            )),
+        );
+        cn_cname.set_line(Some(LineInfo {
+            country: Some("中国".to_owned()),
+            province: Some("浙江,江苏".to_owned()),
+            ..Default::default()
+        }));
+        handler.upsert_mut(cn_cname, 1);
+
+        handler.upsert_mut(
+            Record::from_rdata(
+                Name::from_str("cdn.example.com.").unwrap(),
+                60,
+                RData::A(A::new(192, 0, 2, 99)),
+            ),
+            1,
+        );
+
+        let zj_loc = MapLocationInfo {
+            loc: Some(LineInfo {
+                country: Some("中国".to_owned()),
+                province: Some("浙江".to_owned()),
+                ..Default::default()
+            }),
+        };
+        let lookup = handler
+            .lookup(
+                &LowerName::from(origin.clone()),
+                RecordType::A,
+                None,
+                LookupOptions::default(),
+                &zj_loc,
+            )
+            .await
+            .unwrap();
+        let records = lookup.iter().collect::<Vec<_>>();
+        assert_eq!(records[0].record_type(), RecordType::CNAME);
+        assert_eq!(records[1].record_type(), RecordType::A);
+        assert_eq!(records[1].data, RData::A(A::new(192, 0, 2, 99)));
+
+        let us_loc = MapLocationInfo {
+            loc: Some(LineInfo {
+                country: Some("美国".to_owned()),
+                ..Default::default()
+            }),
+        };
+        let lookup = handler
+            .lookup(
+                &LowerName::from(origin),
+                RecordType::A,
+                None,
+                LookupOptions::default(),
+                &us_loc,
+            )
+            .await
+            .unwrap();
+        assert_eq!(lookup.iter().next().unwrap().record_type(), RecordType::A);
+        assert_eq!(lookup.iter().next().unwrap().data, RData::A(A::new(192, 0, 2, 1)));
+    }
+
+    #[test]
+    fn test_filter_recordset_by_weight_and_not_country() {
+        let name = Name::from_str("w.example.com.").unwrap();
+        let mut rrset = RecordSet::new(name, RecordType::A, 60);
+        rrset.add_rdata_weight(RData::A(A::new(192, 0, 2, 1)), 10);
+        rrset.add_rdata_weight(RData::A(A::new(192, 0, 2, 2)), 20);
+        let filtered = filter_recordset_by_weight(Arc::new(rrset));
+        assert_eq!(filtered.records_num(), 1);
+
+        let rule = LineInfo {
+            country: Some("中国".to_owned()),
+            not_country: true,
+            ..Default::default()
+        };
+        let cn = LineInfo {
+            country: Some("中国".to_owned()),
+            ..Default::default()
+        };
+        let us = LineInfo {
+            country: Some("美国".to_owned()),
+            ..Default::default()
+        };
+        assert!(!location_match(&cn, &rule));
+        assert!(location_match(&us, &rule));
+    }
+}
+
+/// Randomly selects weighted RData entries from `rrset` for A/AAAA/CNAME records.
+#[inline]
+fn filter_recordset_by_weight(rrset: Arc<RecordSet>) -> Arc<RecordSet> {
+    if rrset.is_empty() {
+        return rrset;
+    }
+
+    let rtype = rrset.record_type();
+    if rtype != RecordType::A && rtype != RecordType::AAAA && rtype != RecordType::CNAME {
+        return rrset;
+    }
+
+    if rrset.records_num() <= 1 || !rrset.has_weight() {
+        return rrset;
+    }
+
+    let mut new = RecordSet::new(rrset.name().clone(), rrset.record_type(), rrset.ttl());
+    let mut total_weight: u32 = 0;
+    for r in rrset.records_without_rrsigs() {
+        let w = r.weight();
+        total_weight += w;
+        if w == 0 {
+            new.add_rdata_line(r.data.clone(), r.line_info.clone());
+        }
+    }
+
+    if total_weight > 0 {
+        let w = rand::random::<u32>() % total_weight;
+        let mut now_weight = 0;
+        for r in rrset.records_without_rrsigs() {
+            let weight = r.weight() + now_weight;
+            if weight > 0 && w < weight {
+                new.add_rdata_line_weight(r.data.clone(), r.line_info.clone(), r.weight());
+                break;
+            }
+            now_weight += r.weight();
+        }
+    }
+
+    Arc::new(new)
+}
+
+#[inline]
+fn location_matched_one(rrset: &Arc<RecordSet>, client_loc: &Option<LineInfo>) -> bool {
+    if !rrset.has_line_info() {
+        return false;
+    }
+    let Some(client_loc) = client_loc.as_ref() else {
+        return false;
+    };
+
+    for r in rrset.records_without_rrsigs() {
+        if let Some(meta_loc) = r.line_info() {
+            if location_match(client_loc, meta_loc) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Filters a `RecordSet` to records matching `client_loc`, falling back to default (line-less)
+/// records when no line rule matches.
+#[inline]
+fn filter_recordset_by_location(
+    rrset: Arc<RecordSet>,
+    client_loc: &Option<LineInfo>,
+) -> Arc<RecordSet> {
+    if !rrset.has_line_info() {
+        return rrset;
+    }
+
+    filter_by_line(rrset, client_loc)
+}
+
+#[inline]
+fn filter_by_line(rrset: Arc<RecordSet>, client_loc: &Option<LineInfo>) -> Arc<RecordSet> {
+    let mut new = RecordSet::new(rrset.name().clone(), rrset.record_type(), rrset.ttl());
+    if let Some(client_loc) = client_loc {
+        for r in rrset.records_without_rrsigs() {
+            if let Some(meta_loc) = r.line_info() {
+                if location_match(client_loc, meta_loc) {
+                    new.add_rdata_line_weight(r.data.clone(), r.line_info.clone(), r.weight());
+                }
+            }
+        }
+    }
+
+    if !new.is_empty() {
+        return Arc::new(new);
+    }
+
+    for r in rrset.records_without_rrsigs() {
+        if r.line_info().is_none() {
+            new.add_rdata_weight(r.data.clone(), r.weight());
+        }
+    }
+    Arc::new(new)
+}
+
+#[inline]
+fn location_match(client: &LineInfo, rule: &LineInfo) -> bool {
+    if rule.not_country {
+        return match &rule.country {
+            None => true,
+            Some(country) => not_match_field(&client.country, country),
+        };
+    }
+    match_field(&client.continent, &rule.continent)
+        && match_field(&client.country, &rule.country)
+        && match_province(&client.province, &rule.province)
+        && match_field(&client.city, &rule.city)
+        && match_field(&client.isp, &rule.isp)
+}
+
+#[inline]
+fn match_field(client: &Option<String>, rule: &Option<String>) -> bool {
+    match rule {
+        None => true,
+        Some(r) => client.as_ref() == Some(r),
+    }
+}
+
+#[inline]
+fn match_province(client: &Option<String>, rule: &Option<String>) -> bool {
+    match rule {
+        None => true,
+        Some(r) => client.as_ref().is_some_and(|c| r.contains(c)),
+    }
+}
+
+#[inline]
+fn not_match_field(client: &Option<String>, rule: &str) -> bool {
+    match client {
+        None => true,
+        Some(r) => r != rule,
     }
 }

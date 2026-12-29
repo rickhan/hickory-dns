@@ -29,8 +29,8 @@ use crate::{
     },
     server::Request,
     zone_handler::{
-        AuthLookup, AxfrPolicy, LookupControlFlow, LookupError, LookupOptions, ZoneHandler,
-        ZoneType,
+        AuthLookup, AxfrPolicy, IpLocationInfo, LookupControlFlow, LookupError, LookupOptions,
+        ZoneHandler, ZoneType,
     },
 };
 
@@ -243,6 +243,7 @@ impl<P: ConnectionProvider> ZoneHandler for ForwardZoneHandler<P> {
         rtype: RecordType,
         _request: Option<&Request>,
         _lookup_options: LookupOptions,
+        _ip_loc: &dyn IpLocationInfo,
     ) -> LookupControlFlow<AuthLookup> {
         // TODO: make this an error?
         debug_assert!(self.origin.zone_of(name));

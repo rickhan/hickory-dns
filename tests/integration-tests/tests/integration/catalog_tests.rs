@@ -101,7 +101,8 @@ fn create_test() -> InMemoryZoneHandler {
     let origin = Name::parse("test.com.", None).unwrap();
 
     let mut records = InMemoryZoneHandler::empty(
-        origin.clone(),
+        0,
+            origin.clone(),
         AxfrPolicy::Deny,
         #[cfg(feature = "__dnssec")]
         Some(NxProofKind::Nsec),
@@ -926,6 +927,7 @@ mod dnssec {
         let origin = Name::parse("test.com.", None).unwrap();
 
         let mut records = InMemoryZoneHandler::empty(
+            0,
             origin.clone(),
             AxfrPolicy::Deny,
             Some(NxProofKind::Nsec3 {

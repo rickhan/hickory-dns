@@ -216,6 +216,7 @@ impl ZoneHandler for TestZoneHandler {
         _query_type: RecordType,
         _request: Option<&Request>,
         lookup_options: LookupOptions,
+        _ip_loc: &dyn hickory_server::zone_handler::IpLocationInfo,
     ) -> LookupControlFlow<AuthLookup> {
         let Some(res) = inner_lookup(name, &self.lookup_records, &lookup_options) else {
             panic!("reached end of records without a match");
@@ -227,6 +228,7 @@ impl ZoneHandler for TestZoneHandler {
         &self,
         request: &Request,
         lookup_options: LookupOptions,
+        ip_loc: &dyn hickory_server::zone_handler::IpLocationInfo,
     ) -> (LookupControlFlow<AuthLookup>, Option<TSigResponseContext>) {
         let query = request.query();
         (
@@ -235,6 +237,7 @@ impl ZoneHandler for TestZoneHandler {
                 query.query_type(),
                 Some(request),
                 lookup_options,
+                ip_loc,
             )
             .await,
             None,

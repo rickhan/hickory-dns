@@ -14,6 +14,7 @@ fn file(zone_path: &Path, _module: &str, _test_name: &str) -> FileZoneHandler {
     let config = FileConfig::new(zone_path.to_owned());
 
     FileZoneHandler::try_from_config(
+        0,
         Name::from_str("example.com.").unwrap(),
         AxfrPolicy::Deny,
         None,
@@ -36,6 +37,7 @@ fn test_all_lines_are_loaded() {
     ));
 
     let mut handler = FileZoneHandler::try_from_config(
+        0,
         Name::from_str("example.com.").unwrap(),
         AxfrPolicy::Deny,
         None,
@@ -59,6 +61,7 @@ fn test_implicit_in_class() {
     ));
 
     let handler = FileZoneHandler::try_from_config(
+        0,
         Name::from_str("example.com.").unwrap(),
         AxfrPolicy::Deny,
         None,
@@ -78,6 +81,7 @@ async fn test_ttl_wildcard() {
 
     let zone_name = LowerName::from_str("test.local.").unwrap();
     let mut handler = FileZoneHandler::try_from_config(
+        0,
         Name::from(zone_name.clone()),
         AxfrPolicy::Deny,
         None,

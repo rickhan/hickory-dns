@@ -10,6 +10,7 @@ use hickory_server::zone_handler::AxfrPolicy;
 pub fn create_example() -> InMemoryZoneHandler {
     let origin = Name::parse("example.com.", None).unwrap();
     let mut records = InMemoryZoneHandler::empty(
+        0,
         origin.clone(),
         AxfrPolicy::Deny,
         #[cfg(feature = "__dnssec")]

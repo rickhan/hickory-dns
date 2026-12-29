@@ -31,7 +31,8 @@ use crate::{
 use super::maybe_next_name;
 use crate::{
     proto::rr::{
-        DNSClass, LowerName, Name, RData, Record, RecordSet, RecordType, RrKey, rdata::SOA,
+        DNSClass, LineInfo, LowerName, Name, RData, Record, RecordSet, RecordType, RrKey,
+        rdata::SOA,
     },
     zone_handler::LookupOptions,
 };
@@ -192,7 +193,13 @@ impl InnerInMemory {
         name: &LowerName,
         record_type: RecordType,
         lookup_options: LookupOptions,
+        origin: &LowerName,
+        client_loc: &Option<LineInfo>,
     ) -> Option<Arc<RecordSet>> {
+        if name.num_labels() < origin.num_labels() {
+            return None;
+        }
+
         // Check for delegation
         let mut search_name = name.clone();
         while !search_name.is_root() {
@@ -218,7 +225,7 @@ impl InnerInMemory {
             search_name = search_name.base_name();
         }
 
-        if let Some(rr_set) = self.rr_set_of_type(name, record_type) {
+        if let Some(rr_set) = self.rr_set_of_type(name, record_type, origin, client_loc) {
             return Some(rr_set.clone());
         }
 
@@ -227,7 +234,7 @@ impl InnerInMemory {
             return None;
         }
 
-        self.synthesize_from_wildcard(name, record_type, lookup_options)
+        self.synthesize_from_wildcard(name, record_type, lookup_options, origin, client_loc)
     }
 
     /// Answer for `name` from its source of synthesis (RFC 4592 §3.3.1).
@@ -237,9 +244,11 @@ impl InnerInMemory {
         record_type: RecordType,
         #[cfg_attr(not(feature = "__dnssec"), allow(unused_variables))]
         lookup_options: LookupOptions,
+        origin: &LowerName,
+        client_loc: &Option<LineInfo>,
     ) -> Option<Arc<RecordSet>> {
         let wildcard = self.source_of_synthesis(name)?;
-        let rrset = self.rr_set_of_type(&wildcard, record_type)?;
+        let rrset = self.rr_set_of_type(&wildcard, record_type, origin, client_loc)?;
 
         // we need to change the name to the query name in the result set since this was a wildcard
         let mut new_answer =
@@ -265,7 +274,11 @@ impl InnerInMemory {
         };
 
         for record in records {
-            new_answer.add_rdata(record.data.clone());
+            new_answer.add_rdata_line_weight(
+                record.data.clone(),
+                record.line_info.clone(),
+                record.weight,
+            );
         }
 
         #[cfg(feature = "__dnssec")]
@@ -310,20 +323,53 @@ impl InnerInMemory {
     }
 
     /// The RRset stored at `name` that answers a query for `record_type`, if there is one.
-    fn rr_set_of_type(&self, name: &LowerName, record_type: RecordType) -> Option<&Arc<RecordSet>> {
+    ///
+    /// Matches line-routed records first when `client_loc` matches, falling back to default
+    /// (line-less) records. At the zone apex, CNAME covers A/AAAA queries.
+    fn rr_set_of_type(
+        &self,
+        name: &LowerName,
+        record_type: RecordType,
+        origin: &LowerName,
+        client_loc: &Option<LineInfo>,
+    ) -> Option<&Arc<RecordSet>> {
         fn aname_covers_type(key_type: RecordType, query_type: RecordType) -> bool {
             (query_type == RecordType::A || query_type == RecordType::AAAA)
                 && key_type == RecordType::ANAME
         }
 
+        fn root_cname_covers_type(key_type: RecordType, query_type: RecordType) -> bool {
+            (query_type == RecordType::A || query_type == RecordType::AAAA)
+                && key_type == RecordType::CNAME
+        }
+
+        let is_root = origin == name;
+        let matches_type = |key_type: RecordType| {
+            key_type == record_type
+                || (!is_root && key_type == RecordType::CNAME)
+                || (is_root && root_cname_covers_type(key_type, record_type))
+                || aname_covers_type(key_type, record_type)
+        };
+
+        // Prefer matching line-specific records first.
+        let line_match = self
+            .records_from(name)
+            .take_while(|(key, _)| key.name() == name)
+            .find(|(key, rrset)| {
+                rrset.has_line_info()
+                    && matches_type(key.record_type)
+                    && super::location_matched_one(rrset, client_loc)
+            })
+            .map(|(_key, rr_set)| rr_set);
+
+        if line_match.is_some() {
+            return line_match;
+        }
+
+        // Fall back to default records (no line info).
         self.records_from(name)
             .take_while(|(key, _)| key.name() == name)
-            // remember CNAME can be the only record at a particular label
-            .find(|(key, _)| {
-                key.record_type == record_type
-                    || key.record_type == RecordType::CNAME
-                    || aname_covers_type(key.record_type, record_type)
-            })
+            .find(|(key, rrset)| rrset.has_default() && matches_type(key.record_type))
             .map(|(_key, rr_set)| rr_set)
     }
 
@@ -360,6 +406,8 @@ impl InnerInMemory {
         first_cname: Arc<RecordSet>,
         query_type: RecordType,
         lookup_options: LookupOptions,
+        origin: &LowerName,
+        client_loc: &Option<LineInfo>,
     ) -> (Vec<Arc<RecordSet>>, Option<LowerName>) {
         /// Safety bound on chain depth to prevent excessive work on
         /// pathological zones.  Cycle detection also terminates loops.
@@ -390,7 +438,7 @@ impl InnerInMemory {
                 break; // loop detected
             }
 
-            match self.inner_lookup(&next_name, query_type, lookup_options) {
+            match self.inner_lookup(&next_name, query_type, lookup_options, origin, client_loc) {
                 // Intermediate CNAME — keep chasing.
                 Some(rr_set) if rr_set.record_type() == RecordType::CNAME => chain.push(rr_set),
                 // Terminal record (A, AAAA, MX, etc.).
@@ -473,6 +521,8 @@ impl InnerInMemory {
         next_name: LowerName,
         _search_type: RecordType,
         lookup_options: LookupOptions,
+        origin: &LowerName,
+        client_loc: &Option<LineInfo>,
     ) -> Option<Vec<Arc<RecordSet>>> {
         let mut additionals: Vec<Arc<RecordSet>> = vec![];
 
@@ -504,7 +554,8 @@ impl InnerInMemory {
                     break;
                 }
 
-                let additional = self.inner_lookup(&search, *query_type, lookup_options);
+                let additional =
+                    self.inner_lookup(&search, *query_type, lookup_options, origin, client_loc);
                 names.insert(search);
 
                 let Some(additional) = additional else {
@@ -585,55 +636,8 @@ impl InnerInMemory {
             return false;
         }
 
-        #[cfg(feature = "__dnssec")]
-        fn is_nsec(upsert_type: RecordType, occupied_type: RecordType) -> bool {
-            // NSEC is always allowed
-            upsert_type == RecordType::NSEC
-                || upsert_type == RecordType::NSEC3
-                || occupied_type == RecordType::NSEC
-                || occupied_type == RecordType::NSEC3
-        }
-
-        #[cfg(not(feature = "__dnssec"))]
-        fn is_nsec(_upsert_type: RecordType, _occupied_type: RecordType) -> bool {
-            // TODO: we should make the DNSSEC RecordTypes always visible
-            false
-        }
-
-        /// returns true if an only if the label can not co-occupy space with the checked type
-        fn label_does_not_allow_multiple(
-            upsert_type: RecordType,
-            occupied_type: RecordType,
-            check_type: RecordType,
-        ) -> bool {
-            // it's a CNAME/ANAME but there's a record that's not a CNAME/ANAME at this location
-            (upsert_type == check_type && occupied_type != check_type) ||
-                // it's a different record, but there is already a CNAME/ANAME here
-                (upsert_type != check_type && occupied_type == check_type)
-        }
-
-        // check that CNAME and ANAME is either not already present, or no other records are if it's a CNAME
-        let start_range_key = RrKey::new((&record.name).into(), RecordType::Unknown(u16::MIN));
-        let end_range_key = RrKey::new((&record.name).into(), RecordType::Unknown(u16::MAX));
-
-        let multiple_records_at_label_disallowed = self
-            .records
-            .range(&start_range_key..&end_range_key)
-            // remember CNAME can be the only record at a particular label
-            .any(|(key, _)| {
-                !is_nsec(record.record_type(), key.record_type)
-                    && label_does_not_allow_multiple(
-                        record.record_type(),
-                        key.record_type,
-                        RecordType::CNAME,
-                    )
-            });
-
-        if multiple_records_at_label_disallowed {
-            // consider making this an error?
-            return false;
-        }
-
+        // Per feat/record_line: allow CNAME coexistence across different lines and at the zone
+        // apex (e.g., line-specific CNAME alongside default A/AAAA records).
         let rr_key = RrKey::new((&record.name).into(), record.record_type());
         let records: &mut Arc<RecordSet> = self.records.entry(rr_key).or_insert_with(|| {
             Arc::new(RecordSet::new(
@@ -1082,9 +1086,15 @@ mod tests {
         inner.upsert(ns, 1, DNSClass::IN);
 
         // Lookup A record in sub.example.com (should return referral)
+        let origin_lower = LowerName::from(origin);
         let query_name = Name::from_str("www.sub.example.com.").unwrap();
-        let result =
-            inner.inner_lookup(&query_name.into(), RecordType::A, LookupOptions::default());
+        let result = inner.inner_lookup(
+            &query_name.into(),
+            RecordType::A,
+            LookupOptions::default(),
+            &origin_lower,
+            &None,
+        );
 
         assert!(result.is_some());
         let rrset = result.unwrap();
@@ -1096,6 +1106,8 @@ mod tests {
             &sub.clone().into(),
             RecordType::DS,
             LookupOptions::default(),
+            &origin_lower,
+            &None,
         );
         assert!(result.is_none());
 
@@ -1104,6 +1116,8 @@ mod tests {
             &sub.clone().into(),
             RecordType::NS,
             LookupOptions::default(),
+            &origin_lower,
+            &None,
         );
         assert!(result.is_some());
         let rrset = result.unwrap();

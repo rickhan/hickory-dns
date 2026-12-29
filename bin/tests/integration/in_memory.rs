@@ -15,6 +15,7 @@ use hickory_server::{
 async fn test_cname_loop() {
     subscribe();
     let mut auth = InMemoryZoneHandler::<TokioRuntimeProvider>::empty(
+        0,
         Name::from_str("example.com.").unwrap(),
         AxfrPolicy::Deny,
         #[cfg(feature = "__dnssec")]

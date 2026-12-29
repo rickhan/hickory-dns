@@ -264,6 +264,10 @@ impl FastTableBuilder {
             if rrset.dns_class() != DNSClass::IN {
                 continue;
             }
+            // Skip line-routed or weighted RRsets so they always use the live lookup path.
+            if rrset.has_line_info() || rrset.has_weight() {
+                continue;
+            }
             let rtype = rrset.record_type();
             if !is_fast_path_rtype(rtype) {
                 continue;
@@ -640,5 +644,33 @@ mod tests {
             table.try_answer(&bytes, &mut out, 1232, false),
             FastPathOutcome::Drop
         );
+    }
+
+    #[test]
+    fn skips_line_routed_and_weighted_records() {
+        let origin = LowerName::from(Name::from_str("example.com.").unwrap());
+        let mut lined = RecordSet::with_ttl(
+            Name::from_str("lined.example.com.").unwrap(),
+            RecordType::A,
+            60,
+        );
+        lined.add_rdata_line(
+            RData::A(A(Ipv4Addr::new(192, 0, 2, 10))),
+            Some(crate::proto::rr::LineInfo {
+                country: Some("CN".to_owned()),
+                ..Default::default()
+            }),
+        );
+        let mut weighted = RecordSet::with_ttl(
+            Name::from_str("weighted.example.com.").unwrap(),
+            RecordType::A,
+            60,
+        );
+        weighted.add_rdata_weight(RData::A(A(Ipv4Addr::new(192, 0, 2, 20))), 10);
+
+        let mut builder = FastTableBuilder::new();
+        builder.insert_zone(&origin, &[Arc::new(lined), Arc::new(weighted)]);
+        let table = builder.build();
+        assert!(table.is_empty());
     }
 }

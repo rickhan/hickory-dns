@@ -28,6 +28,7 @@ fn sqlite(zone_path: &Path, module: &str, test_name: &str) -> SqliteZoneHandler 
     let config = sqlite_config(zone_path, journal_path);
 
     block_on(SqliteZoneHandler::try_from_config(
+        0,
         Name::from_str("example.com.").unwrap(),
         AxfrPolicy::Deny,
         true,
@@ -53,6 +54,7 @@ fn sqlite_update(zone_path: &Path, module: &str, test_name: &str) -> SqliteZoneH
     let config = sqlite_config(zone_path, journal_path);
 
     block_on(SqliteZoneHandler::try_from_config(
+        0,
         Name::from_str("example.com.").unwrap(),
         AxfrPolicy::Deny,
         true,

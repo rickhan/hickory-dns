@@ -98,6 +98,7 @@ hickory-proto = { workspace = true, features = ["access-control", "serde"] }
 hickory-net = { workspace = true, features = ["tokio"] }
 hickory-resolver = { workspace = true, features = ["serde", "system-config", "tokio"], optional = true }
 metrics = { workspace = true, optional = true }
+rand = { workspace = true, features = ["thread_rng"] }
 
 [dev-dependencies]
 futures-channel.workspace = true

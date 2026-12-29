@@ -26,8 +26,8 @@ use crate::{
     store::in_memory::{InMemoryZoneHandler, zone_from_path},
     store::rooted,
     zone_handler::{
-        AuthLookup, AxfrPolicy, LookupControlFlow, LookupError, LookupOptions, ZoneHandler,
-        ZoneTransfer, ZoneType,
+        AuthLookup, AxfrPolicy, IpLocationInfo, LookupControlFlow, LookupError, LookupOptions,
+        ZoneHandler, ZoneTransfer, ZoneType,
     },
 };
 use hickory_proto::rr::TSigResponseContext;
@@ -72,8 +72,23 @@ impl FileZoneHandler {
         }
     }
 
+    /// Creates a new ZoneHandler in block mode
+    pub fn block_new(in_memory: InMemoryZoneHandler) -> Self {
+        Self {
+            #[cfg(feature = "metrics")]
+            metrics: PersistentStoreMetrics::new("file"),
+            in_memory,
+        }
+    }
+
+    /// Get the zone id
+    pub fn zone_id(&self) -> u64 {
+        self.in_memory.id()
+    }
+
     /// Read the ZoneHandler for the origin from the specified configuration
     pub fn try_from_config(
+        zone_id: u64,
         origin: Name,
         axfr_policy: AxfrPolicy,
         root_dir: Option<&Path>,
@@ -92,6 +107,7 @@ impl FileZoneHandler {
                 new
             },
             in_memory: InMemoryZoneHandler::new(
+                zone_id,
                 origin,
                 records,
                 axfr_policy,
@@ -154,9 +170,10 @@ impl ZoneHandler for FileZoneHandler {
         rtype: RecordType,
         request: Option<&Request>,
         lookup_options: LookupOptions,
+        ip_loc: &dyn IpLocationInfo,
     ) -> LookupControlFlow<AuthLookup> {
         self.in_memory
-            .lookup(name, rtype, request, lookup_options)
+            .lookup(name, rtype, request, lookup_options, ip_loc)
             .await
     }
 
@@ -175,8 +192,9 @@ impl ZoneHandler for FileZoneHandler {
         &self,
         request: &Request,
         lookup_options: LookupOptions,
+        ip_loc: &dyn IpLocationInfo,
     ) -> (LookupControlFlow<AuthLookup>, Option<TSigResponseContext>) {
-        self.in_memory.search(request, lookup_options).await
+        self.in_memory.search(request, lookup_options, ip_loc).await
     }
 
     async fn zone_transfer(
@@ -290,6 +308,7 @@ mod tests {
             zone_path: PathBuf::from("../../tests/test-data/test_configs/example.com.zone"),
         };
         let handler = FileZoneHandler::try_from_config(
+            0,
             Name::from_str("example.com.").unwrap(),
             AxfrPolicy::Deny,
             None,
@@ -305,6 +324,7 @@ mod tests {
             RecordType::A,
             None,
             LookupOptions::default(),
+            &crate::zone_handler::FakeLocationInfo,
         ))
         .expect("lookup failed");
 
@@ -324,6 +344,7 @@ mod tests {
             RecordType::A,
             None,
             LookupOptions::default(),
+            &crate::zone_handler::FakeLocationInfo,
         ))
         .expect("INCLUDE lookup failed");
 

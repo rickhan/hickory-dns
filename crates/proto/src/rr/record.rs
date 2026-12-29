@@ -9,6 +9,7 @@
 
 use alloc::{borrow::ToOwned, boxed::Box};
 use core::{cmp::Ordering, convert::TryFrom, fmt};
+// use std::vec::Vec;
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -19,7 +20,7 @@ use crate::dnssec::{Proof, Proven};
 use crate::rr::rdata::A;
 use crate::{
     error::ProtoResult,
-    rr::{Name, RData, RecordData, RecordType, dns_class::DNSClass},
+    rr::{LineInfo, Name, RData, RecordData, RecordType, dns_class::DNSClass},
     serialize::binary::{BinDecodable, BinDecoder, BinEncodable, BinEncoder, DecodeError},
 };
 
@@ -108,6 +109,10 @@ pub struct Record<R: RecordData = RData> {
     /// This is only valid if some form of validation has occurred.
     #[cfg(feature = "__dnssec")]
     pub proof: Proof,
+    /// Optional line routing info attached to this record.
+    pub line_info: Option<LineInfo>,
+    /// Optional load-balancing weight for this record (0 means unweighted).
+    pub weight: u32,
 }
 
 impl Record {
@@ -122,6 +127,8 @@ impl Record {
             mdns_cache_flush: false,
             #[cfg(feature = "__dnssec")]
             proof: Proof::default(),
+            line_info: None,
+            weight: 0,
         }
     }
 }
@@ -138,6 +145,8 @@ impl Record {
             mdns_cache_flush: false,
             #[cfg(feature = "__dnssec")]
             proof: Proof::default(),
+            line_info: None,
+            weight: 0,
         }
     }
 
@@ -168,6 +177,8 @@ impl<R: RecordData> Record<R> {
             mdns_cache_flush: false,
             #[cfg(feature = "__dnssec")]
             proof: Proof::default(),
+            line_info: None,
+            weight: 0,
         }
     }
 
@@ -182,6 +193,8 @@ impl<R: RecordData> Record<R> {
             mdns_cache_flush,
             #[cfg(feature = "__dnssec")]
             proof,
+            line_info,
+            weight,
         } = self;
 
         Some(Record {
@@ -193,6 +206,8 @@ impl<R: RecordData> Record<R> {
             mdns_cache_flush,
             #[cfg(feature = "__dnssec")]
             proof,
+            line_info,
+            weight,
         })
     }
 
@@ -207,6 +222,8 @@ impl<R: RecordData> Record<R> {
             mdns_cache_flush,
             #[cfg(feature = "__dnssec")]
             proof,
+            line_info,
+            weight,
         } = self;
 
         let rdata = RecordData::into_rdata(rdata);
@@ -220,6 +237,8 @@ impl<R: RecordData> Record<R> {
             mdns_cache_flush,
             #[cfg(feature = "__dnssec")]
             proof,
+            line_info,
+            weight,
         }
     }
 
@@ -228,6 +247,30 @@ impl<R: RecordData> Record<R> {
     pub fn decrement_ttl(&mut self, offset: u32) -> &mut Self {
         self.ttl = self.ttl.saturating_sub(offset);
         self
+    }
+
+    /// Set the line routing information for this record.
+    pub fn set_line(&mut self, line_info: Option<LineInfo>) -> &mut Self {
+        self.line_info = line_info;
+        self
+    }
+
+    /// Set the load-balancing weight for this record.
+    pub fn set_weight(&mut self, weight: u32) -> &mut Self {
+        self.weight = weight;
+        self
+    }
+
+    /// Returns the line routing information of this record.
+    #[inline]
+    pub fn line_info(&self) -> &Option<LineInfo> {
+        &self.line_info
+    }
+
+    /// Returns the load-balancing weight of this record.
+    #[inline]
+    pub fn weight(&self) -> u32 {
+        self.weight
     }
 
     /// Returns the type of the RecordData in the record
@@ -362,6 +405,8 @@ impl<'r> BinDecodable<'r> for Record<RData> {
             mdns_cache_flush,
             #[cfg(feature = "__dnssec")]
             proof: Proof::default(),
+            line_info: None,
+            weight: 0,
         })
     }
 }
@@ -583,6 +628,8 @@ impl<R: RecordData> RecordRef<'_, R> {
             mdns_cache_flush: self.mdns_cache_flush,
             #[cfg(feature = "__dnssec")]
             proof: self.proof,
+            line_info: None,
+            weight: 0,
         }
     }
 
@@ -645,6 +692,8 @@ impl<'a, R: RecordData> TryFrom<&'a Record> for RecordRef<'a, R> {
             mdns_cache_flush,
             #[cfg(feature = "__dnssec")]
             proof,
+            line_info: _,
+            weight: _,
         } = record;
 
         match R::try_borrow(rdata) {

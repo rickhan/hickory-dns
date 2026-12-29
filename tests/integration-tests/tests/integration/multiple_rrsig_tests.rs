@@ -230,7 +230,8 @@ fn zone_name() -> Name {
 fn example_zone_catalog(key: Box<dyn SigningKey>) -> Catalog {
     let origin = zone_name();
     let mut handler: InMemoryZoneHandler =
-        InMemoryZoneHandler::empty(origin.clone(), AxfrPolicy::Deny, Some(NxProofKind::Nsec));
+        InMemoryZoneHandler::empty(0,
+            origin.clone(), AxfrPolicy::Deny, Some(NxProofKind::Nsec));
 
     const SERIAL: u32 = 1;
     const TTL: u32 = 3600;

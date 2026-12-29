@@ -1034,6 +1034,7 @@ impl SignedZones {
     fn new() -> Self {
         let target_nsec_zone_name = Name::from_ascii("target-nsec.example.").unwrap();
         let mut target_nsec_zone = InMemoryZoneHandler::empty(
+            0,
             target_nsec_zone_name.clone(),
             AxfrPolicy::Deny,
             Some(NxProofKind::Nsec),
@@ -1087,6 +1088,7 @@ impl SignedZones {
 
         let target_nsec3_zone_name = Name::from_ascii("target-nsec3.example.").unwrap();
         let mut target_nsec3_zone = InMemoryZoneHandler::empty(
+            0,
             target_nsec3_zone_name.clone(),
             AxfrPolicy::Deny,
             Some(NxProofKind::Nsec3 {
@@ -1145,6 +1147,7 @@ impl SignedZones {
 
         let alias_nsec_zone_name = Name::from_ascii("alias-nsec.example.").unwrap();
         let mut alias_nsec_zone = InMemoryZoneHandler::empty(
+            0,
             alias_nsec_zone_name.clone(),
             AxfrPolicy::Deny,
             Some(NxProofKind::Nsec),
@@ -1237,6 +1240,7 @@ impl SignedZones {
 
         let alias_nsec3_zone_name = Name::from_ascii("alias-nsec3.example.").unwrap();
         let mut alias_nsec3_zone = InMemoryZoneHandler::empty(
+            0,
             alias_nsec3_zone_name.clone(),
             AxfrPolicy::Deny,
             Some(NxProofKind::Nsec3 {

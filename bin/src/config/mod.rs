@@ -450,6 +450,7 @@ impl ZoneConfig {
                             #[cfg_attr(not(feature = "__dnssec"), allow(unused_mut))]
                             let mut handler =
                                 SqliteZoneHandler::<TokioRuntimeProvider>::try_from_config(
+                                    0,
                                     zone_name.clone(),
                                     axfr_policy,
                                     server_config.is_dnssec_enabled(),
@@ -469,6 +470,7 @@ impl ZoneConfig {
                         ServerStoreConfig::File(config) => {
                             #[cfg_attr(not(feature = "__dnssec"), allow(unused_mut))]
                             let mut handler = FileZoneHandler::try_from_config(
+                                0,
                                 zone_name.clone(),
                                 axfr_policy,
                                 Some(zone_dir),

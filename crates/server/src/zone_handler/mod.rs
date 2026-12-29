@@ -25,7 +25,8 @@ use crate::proto::op::{Edns, ResponseCode};
 #[cfg(feature = "__dnssec")]
 use crate::proto::rr::Name;
 use crate::proto::rr::{
-    LowerName, Record, RecordSet, RecordType, RrsetRecords, TSigResponseContext, rdata::SOA,
+    LowerName, LineInfo, Record, RecordSet, RecordType, RrsetRecords, TSigResponseContext,
+    rdata::SOA,
 };
 #[cfg(feature = "recursor")]
 use crate::resolver::recursor::RecursorError;
@@ -41,6 +42,23 @@ pub use self::auth_lookup::{
 };
 pub use self::catalog::Catalog;
 pub use self::message_response::{MessageResponse, MessageResponseBuilder};
+
+/// Trait for looking up IP geographic/ISP line routing information.
+pub trait IpLocationInfo: Send + Sync {
+    /// Finds line info for the given client IP address string.
+    fn find_ip(&self, ip: &str) -> Option<LineInfo>;
+}
+
+/// No-op [`IpLocationInfo`] implementation that returns `None` for all IPs.
+#[allow(clippy::exhaustive_structs)]
+#[derive(Debug, Copy, Clone)]
+pub struct FakeLocationInfo;
+
+impl IpLocationInfo for FakeLocationInfo {
+    fn find_ip(&self, _ip: &str) -> Option<LineInfo> {
+        None
+    }
+}
 
 /// ZoneHandler implementations can be used with a `Catalog`
 #[async_trait::async_trait]
@@ -90,6 +108,7 @@ pub trait ZoneHandler: Send + Sync {
         rtype: RecordType,
         request: Option<&Request>,
         lookup_options: LookupOptions,
+        ip_location: &dyn IpLocationInfo,
     ) -> LookupControlFlow<AuthLookup>;
 
     /// Consulting lookup for all Resource Records matching the given `Name` and `RecordType`. This
@@ -150,6 +169,7 @@ pub trait ZoneHandler: Send + Sync {
         &self,
         request: &Request,
         lookup_options: LookupOptions,
+        ip_location: &dyn IpLocationInfo,
     ) -> (LookupControlFlow<AuthLookup>, Option<TSigResponseContext>) {
         let query = request.query();
         (
@@ -158,6 +178,7 @@ pub trait ZoneHandler: Send + Sync {
                 query.query_type(),
                 Some(request),
                 lookup_options,
+                ip_location,
             )
             .await,
             None,

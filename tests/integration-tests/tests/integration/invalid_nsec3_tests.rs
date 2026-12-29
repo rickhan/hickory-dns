@@ -437,7 +437,8 @@ fn example_zone_catalog(key: Box<dyn SigningKey>) -> Catalog {
 /// Constructs a zone handler based on the zone file described in RFC 5155 Appendix A.
 fn example_zone_handler(origin: Name, key: Box<dyn SigningKey>) -> InMemoryZoneHandler {
     let mut handler = InMemoryZoneHandler::empty(
-        origin.clone(),
+        0,
+            origin.clone(),
         AxfrPolicy::Deny,
         Some(NxProofKind::Nsec3 {
             algorithm: Nsec3HashAlgorithm::SHA1,

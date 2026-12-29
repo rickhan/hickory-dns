@@ -18,6 +18,7 @@ use std::{
     sync::Arc,
 };
 
+use crate::zone_handler::{FakeLocationInfo, IpLocationInfo};
 use anyhow::Context;
 use futures_util::lock::Mutex;
 use serde::Deserialize;
@@ -113,6 +114,7 @@ impl<P: RuntimeProvider + Send + Sync> SqliteZoneHandler<P> {
 
     /// load the zone handler from the configuration
     pub async fn try_from_config(
+        zone_id: u64,
         origin: Name,
         axfr_policy: AxfrPolicy,
         enable_dnssec: bool,
@@ -145,6 +147,7 @@ impl<P: RuntimeProvider + Send + Sync> SqliteZoneHandler<P> {
                 .with_context(|| format!("error opening journal: {journal_path:?}"))?;
 
             let in_memory = InMemoryZoneHandler::empty(
+                zone_id,
                 zone_name.clone(),
                 AxfrPolicy::AllowAll, // We apply our own AXFR policy before invoking the InMemoryZoneHandler.
                 #[cfg(feature = "__dnssec")]
@@ -168,6 +171,7 @@ impl<P: RuntimeProvider + Send + Sync> SqliteZoneHandler<P> {
             let records = zone_from_path(&zone_path, zone_name.clone())?;
 
             let in_memory = InMemoryZoneHandler::new(
+                zone_id,
                 zone_name.clone(),
                 records,
                 AxfrPolicy::AllowAll, // We apply our own AXFR policy before invoking the InMemoryZoneHandler.
@@ -419,6 +423,7 @@ impl<P: RuntimeProvider + Send + Sync> SqliteZoneHandler<P> {
                                         RecordType::ANY,
                                         None,
                                         LookupOptions::default(),
+                                        &FakeLocationInfo,
                                     )
                                     .await
                                     .unwrap_or_default()
@@ -432,7 +437,13 @@ impl<P: RuntimeProvider + Send + Sync> SqliteZoneHandler<P> {
                             // ANY      rrset    empty    RRset exists (value independent)
                             rrset => {
                                 if self
-                                    .lookup(&required_name, rrset, None, LookupOptions::default())
+                                    .lookup(
+                                        &required_name,
+                                        rrset,
+                                        None,
+                                        LookupOptions::default(),
+                                        &FakeLocationInfo,
+                                    )
                                     .await
                                     .unwrap_or_default()
                                     .was_empty()
@@ -458,6 +469,7 @@ impl<P: RuntimeProvider + Send + Sync> SqliteZoneHandler<P> {
                                         RecordType::ANY,
                                         None,
                                         LookupOptions::default(),
+                                        &FakeLocationInfo,
                                     )
                                     .await
                                     .unwrap_or_default()
@@ -471,7 +483,13 @@ impl<P: RuntimeProvider + Send + Sync> SqliteZoneHandler<P> {
                             // NONE     rrset    empty    RRset does not exist
                             rrset => {
                                 if !self
-                                    .lookup(&required_name, rrset, None, LookupOptions::default())
+                                    .lookup(
+                                        &required_name,
+                                        rrset,
+                                        None,
+                                        LookupOptions::default(),
+                                        &FakeLocationInfo,
+                                    )
                                     .await
                                     .unwrap_or_default()
                                     .was_empty()
@@ -495,6 +513,7 @@ impl<P: RuntimeProvider + Send + Sync> SqliteZoneHandler<P> {
                             require.record_type(),
                             None,
                             LookupOptions::default(),
+                            &FakeLocationInfo,
                         )
                         .await
                         .unwrap_or_default()
@@ -1090,9 +1109,10 @@ impl<P: RuntimeProvider + Send + Sync> ZoneHandler for SqliteZoneHandler<P> {
         rtype: RecordType,
         request: Option<&Request>,
         lookup_options: LookupOptions,
+        ip_loc: &dyn IpLocationInfo,
     ) -> LookupControlFlow<AuthLookup> {
         self.in_memory
-            .lookup(name, rtype, request, lookup_options)
+            .lookup(name, rtype, request, lookup_options, ip_loc)
             .await
     }
 
@@ -1100,6 +1120,7 @@ impl<P: RuntimeProvider + Send + Sync> ZoneHandler for SqliteZoneHandler<P> {
         &self,
         request: &Request,
         lookup_options: LookupOptions,
+        ip_loc: &dyn IpLocationInfo,
     ) -> (LookupControlFlow<AuthLookup>, Option<TSigResponseContext>) {
         if request.query().query_type() == RecordType::AXFR {
             return (
@@ -1110,7 +1131,7 @@ impl<P: RuntimeProvider + Send + Sync> ZoneHandler for SqliteZoneHandler<P> {
             );
         }
 
-        let (search, _) = self.in_memory.search(request, lookup_options).await;
+        let (search, _) = self.in_memory.search(request, lookup_options, ip_loc).await;
 
         (search, None)
     }
@@ -1302,6 +1323,7 @@ mod tests {
             .join("../../tests/test-data/test_configs/example.com.zone");
 
         let in_memory: InMemoryZoneHandler<TokioRuntimeProvider> = InMemoryZoneHandler::new(
+            0,
             origin.clone(),
             zone_from_path(&zone_path, origin.clone()).unwrap(),
             AxfrPolicy::AllowAll,
@@ -1353,6 +1375,7 @@ mod tests {
         // "Restart": recover into a new handler from the same journal.
         let in_memory_recovered: InMemoryZoneHandler<TokioRuntimeProvider> =
             InMemoryZoneHandler::empty(
+                0,
                 origin.clone(),
                 AxfrPolicy::AllowAll,
                 #[cfg(feature = "__dnssec")]

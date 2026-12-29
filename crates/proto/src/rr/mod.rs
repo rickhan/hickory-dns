@@ -17,6 +17,9 @@ pub use dns_class::DNSClass;
 pub mod domain;
 pub use domain::{IntoName, Label, Name};
 
+pub mod line_info;
+pub use line_info::LineInfo;
+
 mod lower_name;
 pub use lower_name::LowerName;
 
