@@ -73,7 +73,7 @@ pub use request_handler::{Request, RequestHandler, ResponseInfo};
 #[cfg(feature = "xdp")]
 pub mod xdp;
 #[cfg(all(target_os = "linux", feature = "xdp"))]
-pub use xdp::Xdp;
+pub use xdp::{Xdp, XdpBlacklist};
 #[cfg(feature = "xdp")]
 pub use xdp::{
     FastPathHit, FastPathHitCallback, FastTable, FastTableBuilder, FastTableReloader, XdpConfig,

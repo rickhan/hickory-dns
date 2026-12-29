@@ -10,7 +10,9 @@
 
 use std::{
     ffi::CString,
-    io, mem, ptr,
+    io,
+    path::Path,
+    ptr,
     sync::atomic::{AtomicU32, Ordering},
 };
 
@@ -20,9 +22,18 @@ use super::bpf_prog::BpfInsn;
 
 // BPF syscall constants (from linux/bpf.h).
 const BPF_MAP_CREATE: libc::c_long = 0;
+const BPF_MAP_LOOKUP_ELEM: libc::c_long = 1;
 const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
+const BPF_MAP_DELETE_ELEM: libc::c_long = 3;
+const BPF_MAP_GET_NEXT_KEY: libc::c_long = 4;
 const BPF_PROG_LOAD: libc::c_long = 5;
+const BPF_OBJ_PIN: libc::c_long = 6;
+const BPF_OBJ_GET: libc::c_long = 7;
+const BPF_MAP_TYPE_HASH: u32 = 1;
+const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
+const BPF_MAP_TYPE_LPM_TRIE: u32 = 11;
 const BPF_MAP_TYPE_XSKMAP: u32 = 17;
+const BPF_F_NO_PREALLOC: u32 = 1 << 0;
 const BPF_PROG_TYPE_XDP: u32 = 6;
 
 // Netlink XDP constants (from linux/if_link.h).
@@ -127,23 +138,247 @@ fn sys_bpf(cmd: libc::c_long, attr: &BpfAttr) -> io::Result<libc::c_int> {
 
 /// Creates a `BPF_MAP_TYPE_XSKMAP` with `max_entries` slots (`u32 -> xsk_fd`).
 pub(crate) fn create_xsk_map(max_entries: u32, name: &str) -> io::Result<OwnedFd> {
+    create_bpf_map(BPF_MAP_TYPE_XSKMAP, 4, 4, max_entries, 0, name)
+}
+
+pub(crate) fn create_bpf_map(
+    map_type: u32,
+    key_size: u32,
+    value_size: u32,
+    max_entries: u32,
+    map_flags: u32,
+    name: &str,
+) -> io::Result<OwnedFd> {
     let mut attr = BpfAttr::zeroed();
-    attr.put_u32(0, BPF_MAP_TYPE_XSKMAP);
-    attr.put_u32(4, 4); // key_size = sizeof(u32)
-    attr.put_u32(8, 4); // value_size = sizeof(u32)
+    attr.put_u32(0, map_type);
+    attr.put_u32(4, key_size);
+    attr.put_u32(8, value_size);
     attr.put_u32(12, max_entries);
+    attr.put_u32(16, map_flags);
     attr.put_name(28, name);
 
     let fd = sys_bpf(BPF_MAP_CREATE, &attr).map_err(|err| {
         io::Error::new(
             err.kind(),
             format!(
-                "BPF_MAP_CREATE (XSKMAP, max_entries={max_entries}) failed: {err} \
+                "BPF_MAP_CREATE (type={map_type}, name={name}, max_entries={max_entries}) failed: {err} \
                  (requires CAP_BPF/CAP_SYS_ADMIN)"
             ),
         )
     })?;
     Ok(OwnedFd(fd))
+}
+
+/// Pins a BPF object fd to `path` on `bpffs`.
+pub(crate) fn bpf_obj_pin(fd: libc::c_int, path: &Path) -> io::Result<()> {
+    let c_path = CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid bpffs path"))?;
+    let mut attr = BpfAttr::zeroed();
+    attr.put_u64(0, c_path.as_ptr() as u64);
+    attr.put_u32(8, fd as u32);
+    sys_bpf(BPF_OBJ_PIN, &attr).map(|_| ())
+}
+
+/// Opens an existing pinned BPF object from `bpffs`.
+pub(crate) fn bpf_obj_get(path: &Path) -> io::Result<OwnedFd> {
+    let c_path = CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid bpffs path"))?;
+    let mut attr = BpfAttr::zeroed();
+    attr.put_u64(0, c_path.as_ptr() as u64);
+    sys_bpf(BPF_OBJ_GET, &attr).map(OwnedFd)
+}
+
+/// Result of opening or creating the three IPv4 blacklist maps.
+/// Freshly-created maps are only pinned after `set_xdp_fd` succeeds, so an `EBUSY` fallback to
+/// pure UDP never leaves stale pinned maps behind on `bpffs`.
+pub(crate) struct PreparedBlacklistMaps {
+    pub(crate) blacklist: OwnedFd,
+    pub(crate) blacklist_net: OwnedFd,
+    pub(crate) drop_stats: OwnedFd,
+    pub(crate) pin_if_needed: Vec<(libc::c_int, std::path::PathBuf)>,
+}
+
+impl PreparedBlacklistMaps {
+    /// Pins any freshly created maps once XDP attachment has succeeded.
+    pub(crate) fn commit_pins(&self) -> io::Result<()> {
+        for (fd, path) in &self.pin_if_needed {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if let Err(err) = bpf_obj_pin(*fd, path) {
+                if err.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Opens existing pinned blacklist maps from `pin_dir`, or creates fresh anonymous maps queued
+/// to be pinned via [`PreparedBlacklistMaps::commit_pins`] once XDP attach succeeds.
+pub(crate) fn prepare_blacklist_maps(
+    pin_dir: Option<&Path>,
+    max_ips: u32,
+    max_cidrs: u32,
+) -> io::Result<PreparedBlacklistMaps> {
+    let mut pin_if_needed = Vec::new();
+    let mut open_one = |name: &str,
+                        map_type: u32,
+                        key_size: u32,
+                        value_size: u32,
+                        max_entries: u32,
+                        map_flags: u32,
+                        bpf_name: &str|
+     -> io::Result<OwnedFd> {
+        if let Some(dir) = pin_dir {
+            let path = dir.join(name);
+            if path.exists() {
+                if let Ok(fd) = bpf_obj_get(&path) {
+                    return Ok(fd);
+                }
+            }
+            let fd = create_bpf_map(map_type, key_size, value_size, max_entries, map_flags, bpf_name)?;
+            pin_if_needed.push((fd.as_raw(), path));
+            return Ok(fd);
+        }
+        create_bpf_map(map_type, key_size, value_size, max_entries, map_flags, bpf_name)
+    };
+
+    let blacklist = open_one(
+        "blacklist",
+        BPF_MAP_TYPE_HASH,
+        4,
+        8,
+        max_ips,
+        0,
+        "hickory_bl",
+    )?;
+    let blacklist_net = open_one(
+        "blacklist_net",
+        BPF_MAP_TYPE_LPM_TRIE,
+        8,
+        8,
+        max_cidrs,
+        BPF_F_NO_PREALLOC,
+        "hickory_bl_net",
+    )?;
+    let drop_stats = open_one(
+        "drop_stats",
+        BPF_MAP_TYPE_PERCPU_ARRAY,
+        4,
+        8,
+        1,
+        0,
+        "hickory_drops",
+    )?;
+
+    Ok(PreparedBlacklistMaps {
+        blacklist,
+        blacklist_net,
+        drop_stats,
+        pin_if_needed,
+    })
+}
+
+pub(crate) fn bpf_map_update_bytes(map_fd: libc::c_int, key: &[u8], value: &[u8]) -> io::Result<()> {
+    let mut attr = BpfAttr::zeroed();
+    attr.put_u32(0, map_fd as u32);
+    attr.put_u64(8, key.as_ptr() as u64);
+    attr.put_u64(16, value.as_ptr() as u64);
+    attr.put_u64(24, 0);
+    sys_bpf(BPF_MAP_UPDATE_ELEM, &attr).map(|_| ())
+}
+
+pub(crate) fn bpf_map_delete_bytes(map_fd: libc::c_int, key: &[u8]) -> io::Result<()> {
+    let mut attr = BpfAttr::zeroed();
+    attr.put_u32(0, map_fd as u32);
+    attr.put_u64(8, key.as_ptr() as u64);
+    match sys_bpf(BPF_MAP_DELETE_ELEM, &attr) {
+        Ok(_) => Ok(()),
+        Err(err) if err.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn bpf_map_flush(map_fd: libc::c_int, key_len: usize) -> io::Result<()> {
+    let mut cur_key: Option<Vec<u8>> = None;
+    let mut next_key = vec![0u8; key_len];
+    let mut to_delete = Vec::new();
+    loop {
+        let mut attr = BpfAttr::zeroed();
+        attr.put_u32(0, map_fd as u32);
+        if let Some(ref k) = cur_key {
+            attr.put_u64(8, k.as_ptr() as u64);
+        }
+        attr.put_u64(16, next_key.as_mut_ptr() as u64);
+        match sys_bpf(BPF_MAP_GET_NEXT_KEY, &attr) {
+            Ok(_) => {
+                to_delete.push(next_key.clone());
+                cur_key = Some(next_key.clone());
+            }
+            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => break,
+            Err(err) => return Err(err),
+        }
+    }
+    for key in to_delete {
+        bpf_map_delete_bytes(map_fd, &key)?;
+    }
+    Ok(())
+}
+
+/// Sums a single `u64` counter stored at key `0` in a `BPF_MAP_TYPE_PERCPU_ARRAY`.
+pub(crate) fn read_percpu_u64(map_fd: libc::c_int) -> io::Result<u64> {
+    let num_cpus = num_possible_cpus();
+    let mut values = vec![0u64; num_cpus];
+    let key = 0u32;
+    let mut attr = BpfAttr::zeroed();
+    attr.put_u32(0, map_fd as u32);
+    attr.put_u64(8, (&key as *const u32) as u64);
+    attr.put_u64(16, values.as_mut_ptr() as u64);
+    sys_bpf(BPF_MAP_LOOKUP_ELEM, &attr)?;
+    Ok(values.into_iter().sum())
+}
+
+fn num_possible_cpus() -> usize {
+    if let Ok(content) = std::fs::read_to_string("/sys/devices/system/cpu/possible") {
+        let s = content.trim();
+        let mut max_id = 0usize;
+        let mut found = false;
+        for part in s.split(',') {
+            if let Some((_, end)) = part.split_once('-') {
+                if let Ok(v) = end.parse::<usize>() {
+                    max_id = max_id.max(v);
+                    found = true;
+                }
+            } else if let Ok(v) = part.parse::<usize>() {
+                max_id = max_id.max(v);
+                found = true;
+            }
+        }
+        if found {
+            return max_id + 1;
+        }
+    }
+    // SAFETY: standard POSIX sysconf query.
+    let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_CONF) };
+    if n > 0 { n as usize } else { 1 }
+}
+
+/// Returns current monotonic clock time in nanoseconds (matching `bpf_ktime_get_ns()`).
+pub(crate) fn monotonic_now_ns() -> io::Result<u64> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid writable `timespec`.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((ts.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec as u64))
 }
 
 /// Updates an entry `(queue_id -> xsk_fd)` inside an `XSKMAP`.
@@ -225,7 +460,7 @@ pub(crate) fn set_xdp_fd(ifindex: u32, prog_fd: libc::c_int, flags: u32) -> io::
     }
     let sock = OwnedFd(raw_fd);
 
-    let mut addr: libc::sockaddr_nl = unsafe { mem::zeroed() };
+    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     addr.nl_family = libc::AF_NETLINK as u16;
     // SAFETY: binding an AF_NETLINK socket to kernel PID 0.
     let bind_rc = unsafe {
@@ -345,7 +580,7 @@ impl Drop for XdpAttachment {
 /// Pins the current OS thread to a single logical CPU core via `sched_setaffinity`.
 pub(crate) fn pin_current_thread_to_cpu(cpu: usize) -> io::Result<()> {
     // SAFETY: zeroed `cpu_set_t` is valid.
-    let mut set: libc::cpu_set_t = unsafe { mem::zeroed() };
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
     // SAFETY: `CPU_ZERO` / `CPU_SET` operate on `set`.
     unsafe {
         libc::CPU_ZERO(&mut set);

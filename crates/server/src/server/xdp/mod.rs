@@ -33,6 +33,7 @@ use std::{
     io,
     net::{Ipv4Addr, Ipv6Addr},
     num::NonZero,
+    path::PathBuf,
     sync::{Arc, mpsc},
     thread,
 };
@@ -62,14 +63,16 @@ use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 use self::{
-    bpf_prog::{XdpFilterSpec, build_xdp_filter_prog},
+    bpf_prog::{BlacklistMapFds, XdpFilterSpec, build_xdp_filter_prog_with_blacklist},
     fast_table::FastPathOutcome as Fpo,
     packet::{ParsedUdpPacket, finalize_udp_reply, parse_udp_packet, write_udp_reply},
     sys::{
-        XDP_COPY, XDP_FLAGS_DRV_MODE, XDP_FLAGS_HW_MODE, XDP_FLAGS_SKB_MODE,
-        XDP_FLAGS_UPDATE_IF_NOEXIST, XDP_ZEROCOPY, XdpAttachment, XskSocket, create_xsk_map,
-        if_nametoindex, is_already_attached_error, load_xdp_prog, pin_current_thread_to_cpu,
-        set_xdp_fd, update_xsk_map,
+        OwnedFd, XDP_COPY, XDP_FLAGS_DRV_MODE, XDP_FLAGS_HW_MODE, XDP_FLAGS_SKB_MODE,
+        XDP_FLAGS_UPDATE_IF_NOEXIST, XDP_ZEROCOPY, XdpAttachment, XskSocket,
+        bpf_map_delete_bytes, bpf_map_flush, bpf_map_update_bytes, create_xsk_map,
+        if_nametoindex, is_already_attached_error, load_xdp_prog, monotonic_now_ns,
+        pin_current_thread_to_cpu, prepare_blacklist_maps, read_percpu_u64, set_xdp_fd,
+        update_xsk_map,
     },
 };
 
@@ -143,6 +146,19 @@ pub struct XdpConfig {
     /// If `false` (the default), attach with `XDP_FLAGS_UPDATE_IF_NOEXIST` so an existing XDP
     /// program on the interface is never overwritten (`Xdp::new` returns `EBUSY` instead).
     pub replace_existing: bool,
+    /// Optional `bpffs` directory (e.g., `"/sys/fs/bpf/sudns"`) where IPv4 `blacklist`,
+    /// `blacklist_net`, and `drop_stats` maps are pinned for cross-process updates.
+    ///
+    /// When `enable_blacklist` is `true` and `blacklist_pin_dir` is `None`, anonymous maps are
+    /// created and managed via [`Xdp::blacklist`].
+    pub blacklist_pin_dir: Option<PathBuf>,
+    /// Enable kernel-space IPv4 blacklist (`HASH` + `LPM_TRIE`) and per-CPU drop counter inside
+    /// the XDP program before redirecting UDP packets to `AF_XDP`.
+    pub enable_blacklist: bool,
+    /// Maximum entries in the exact IPv4 `blacklist` hash map.
+    pub blacklist_max_ips: u32,
+    /// Maximum entries in the CIDR IPv4 `blacklist_net` LPM trie map.
+    pub blacklist_max_cidrs: u32,
 }
 
 impl XdpConfig {
@@ -166,6 +182,10 @@ impl XdpConfig {
             poll_timeout_ms: 50,
             pin_threads: true,
             replace_existing: false,
+            blacklist_pin_dir: None,
+            enable_blacklist: false,
+            blacklist_max_ips: 131_072,
+            blacklist_max_cidrs: 16_384,
         }
     }
 
@@ -242,6 +262,65 @@ impl XdpConfig {
     }
 }
 
+/// Thread-safe handle to the XDP kernel-space IPv4 blacklist and drop-counter maps.
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub struct XdpBlacklist {
+    blacklist_fd: Arc<OwnedFd>,
+    blacklist_net_fd: Arc<OwnedFd>,
+    drop_stats_fd: Arc<OwnedFd>,
+}
+
+#[cfg(target_os = "linux")]
+impl XdpBlacklist {
+    fn expire_ns(ttl_secs: i64) -> io::Result<u64> {
+        if ttl_secs <= 0 {
+            return Ok(0);
+        }
+        Ok(monotonic_now_ns()?.saturating_add((ttl_secs as u64).saturating_mul(1_000_000_000)))
+    }
+
+    /// Inserts or updates a single IPv4 address (`ttl_secs <= 0` means permanent).
+    pub fn add_ipv4(&self, ip: Ipv4Addr, ttl_secs: i64) -> io::Result<()> {
+        let key = ip.octets();
+        let val = Self::expire_ns(ttl_secs)?.to_ne_bytes();
+        bpf_map_update_bytes(self.blacklist_fd.as_raw(), &key, &val)
+    }
+
+    /// Removes a single IPv4 address from the blacklist.
+    pub fn del_ipv4(&self, ip: Ipv4Addr) -> io::Result<()> {
+        bpf_map_delete_bytes(self.blacklist_fd.as_raw(), &ip.octets())
+    }
+
+    /// Inserts or updates an IPv4 CIDR prefix (`ttl_secs <= 0` means permanent).
+    pub fn add_ipv4_cidr(&self, net: ipnet::Ipv4Net, ttl_secs: i64) -> io::Result<()> {
+        let mut key = [0u8; 8];
+        key[0..4].copy_from_slice(&u32::from(net.prefix_len()).to_ne_bytes());
+        key[4..8].copy_from_slice(&net.network().octets());
+        let val = Self::expire_ns(ttl_secs)?.to_ne_bytes();
+        bpf_map_update_bytes(self.blacklist_net_fd.as_raw(), &key, &val)
+    }
+
+    /// Removes an IPv4 CIDR prefix from the blacklist.
+    pub fn del_ipv4_cidr(&self, net: ipnet::Ipv4Net) -> io::Result<()> {
+        let mut key = [0u8; 8];
+        key[0..4].copy_from_slice(&u32::from(net.prefix_len()).to_ne_bytes());
+        key[4..8].copy_from_slice(&net.network().octets());
+        bpf_map_delete_bytes(self.blacklist_net_fd.as_raw(), &key)
+    }
+
+    /// Removes all exact IP and CIDR entries from both blacklist maps.
+    pub fn flush(&self) -> io::Result<()> {
+        bpf_map_flush(self.blacklist_fd.as_raw(), 4)?;
+        bpf_map_flush(self.blacklist_net_fd.as_raw(), 8)
+    }
+
+    /// Returns the cumulative number of UDP packets dropped by the XDP blacklist across all CPUs.
+    pub fn drop_count(&self) -> io::Result<u64> {
+        read_percpu_u64(self.drop_stats_fd.as_raw())
+    }
+}
+
 /// `AF_XDP` transport for UDP DNS serving on Linux.
 ///
 /// Construct [`Xdp`] **before** dropping privileges so that BPF loading, XDP attachment, and
@@ -254,6 +333,7 @@ pub struct Xdp {
     fast_table: Option<Arc<FastTable>>,
     reloader: Option<FastTableReloader>,
     on_fast_hit: Option<FastPathHitCallback>,
+    blacklist: Option<XdpBlacklist>,
 }
 
 #[cfg(target_os = "linux")]
@@ -277,13 +357,27 @@ impl Xdp {
         })?;
 
         let xsk_map = create_xsk_map(max_entries, "hickory_xsks")?;
-        let insns = build_xdp_filter_prog(
+        let prepared_bl = if config.enable_blacklist || config.blacklist_pin_dir.is_some() {
+            Some(prepare_blacklist_maps(
+                config.blacklist_pin_dir.as_deref(),
+                config.blacklist_max_ips,
+                config.blacklist_max_cidrs,
+            )?)
+        } else {
+            None
+        };
+        let insns = build_xdp_filter_prog_with_blacklist(
             xsk_map.as_raw(),
             XdpFilterSpec {
                 port: config.port,
                 ipv4_dst: config.ipv4_dst,
                 ipv6_dst: config.ipv6_dst,
             },
+            prepared_bl.as_ref().map(|p| BlacklistMapFds {
+                blacklist_fd: p.blacklist.as_raw(),
+                blacklist_net_fd: p.blacklist_net.as_raw(),
+                drop_stats_fd: p.drop_stats.as_raw(),
+            }),
         );
         let prog = load_xdp_prog(&insns, "hickory_xdp")?;
 
@@ -336,6 +430,20 @@ impl Xdp {
 
         let attachment = Arc::new(XdpAttachment::new(ifindex, attach_flags, prog, xsk_map));
 
+        // Only pin freshly-created blacklist maps after XDP attachment succeeded, so an EBUSY
+        // fallback to pure UDP never leaves stale maps on bpffs.
+        let blacklist = match prepared_bl {
+            Some(prepared) => {
+                prepared.commit_pins()?;
+                Some(XdpBlacklist {
+                    blacklist_fd: Arc::new(prepared.blacklist),
+                    blacklist_net_fd: Arc::new(prepared.blacklist_net),
+                    drop_stats_fd: Arc::new(prepared.drop_stats),
+                })
+            }
+            None => None,
+        };
+
         let bind_mode_flags = match config.socket_mode {
             XdpSocketMode::Auto => 0,
             XdpSocketMode::Copy => XDP_COPY,
@@ -383,7 +491,13 @@ impl Xdp {
             fast_table: None,
             reloader: None,
             on_fast_hit: None,
+            blacklist,
         })
+    }
+
+    /// Returns a cloneable handle to the kernel-space IPv4 blacklist maps, if enabled.
+    pub fn blacklist(&self) -> Option<XdpBlacklist> {
+        self.blacklist.clone()
     }
 
     /// Returns `true` if `err` indicates that another XDP program is already attached to the
@@ -434,6 +548,7 @@ impl SealedTransport for Xdp {
             fast_table,
             reloader,
             on_fast_hit,
+            blacklist: _blacklist,
         } = self;
 
         let reloader = match reloader {
