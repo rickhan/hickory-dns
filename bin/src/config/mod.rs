@@ -217,6 +217,121 @@ pub(crate) struct Config {
     /// Datagrams larger than this size are truncated by the kernel and fail to parse.
     #[serde(default = "default_udp_max_payload_size")]
     pub(crate) udp_max_payload_size: u16,
+    /// Optional Linux `AF_XDP` transport configuration (requires the `xdp` feature).
+    #[cfg(all(target_os = "linux", feature = "xdp"))]
+    pub(crate) xdp: Option<XdpTomlConfig>,
+}
+
+/// Optional TOML configuration for the Linux `AF_XDP` transport.
+///
+/// Requires the `xdp` Cargo feature and appropriate privileges (`CAP_NET_ADMIN` / `CAP_BPF`)
+/// prior to dropping privileges.
+#[cfg(all(target_os = "linux", feature = "xdp"))]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct XdpTomlConfig {
+    /// Network interface name to attach XDP to (e.g., `"eth0"`).
+    pub(crate) interface: String,
+    /// RX/TX queue IDs to bind `AF_XDP` sockets to. Defaults to `[0]`.
+    #[serde(default = "default_xdp_queues")]
+    pub(crate) queues: Vec<u32>,
+    /// Optional CPU core IDs to pin each queue worker thread to (same length as `queues`).
+    pub(crate) cpu_cores: Option<Vec<usize>>,
+    /// Whether to pin each queue worker thread to a CPU core. Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub(crate) pin_threads: bool,
+    /// XDP attach mode (`"auto"`, `"skb"`, `"native"`, or `"hw"`). Defaults to `"auto"`.
+    #[serde(default)]
+    pub(crate) mode: XdpTomlMode,
+    /// `AF_XDP` socket mode (`"auto"`, `"copy"`, or `"zero-copy"`). Defaults to `"auto"`.
+    #[serde(default)]
+    pub(crate) socket_mode: XdpTomlSocketMode,
+    /// Enable `XDP_USE_NEED_WAKEUP`. Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub(crate) use_need_wakeup: bool,
+    /// Number of UMEM frames per queue (power of two >= 64). Defaults to `4096`.
+    #[serde(default = "default_xdp_frame_count")]
+    pub(crate) frame_count: u32,
+    /// Size of each UMEM frame in bytes (`2048` or `4096`). Defaults to `2048`.
+    #[serde(default = "default_xdp_frame_size")]
+    pub(crate) frame_size: u32,
+    /// Ring descriptor count for RX/TX/Fill/Completion rings (power of two >= 32). Defaults to `2048`.
+    #[serde(default = "default_xdp_ring_size")]
+    pub(crate) ring_size: u32,
+    /// Maximum packets popped per RX batch. Defaults to `64`.
+    #[serde(default = "default_xdp_batch_size")]
+    pub(crate) batch_size: usize,
+    /// Maximum concurrent fallback queries dispatched to Tokio per queue. Defaults to `256`.
+    #[serde(default = "default_xdp_max_concurrent_fallback")]
+    pub(crate) max_concurrent_fallback: usize,
+    /// Idle `poll()` timeout in milliseconds. Defaults to `50`.
+    #[serde(default = "default_xdp_poll_timeout_ms")]
+    pub(crate) poll_timeout_ms: i32,
+    /// Optional IPv4 destination IP filter for the XDP program.
+    pub(crate) ipv4_dst: Option<Ipv4Addr>,
+    /// Optional IPv6 destination IP filter for the XDP program.
+    pub(crate) ipv6_dst: Option<Ipv6Addr>,
+}
+
+#[cfg(all(target_os = "linux", feature = "xdp"))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum XdpTomlMode {
+    #[default]
+    Auto,
+    Skb,
+    Native,
+    Hw,
+}
+
+#[cfg(all(target_os = "linux", feature = "xdp"))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum XdpTomlSocketMode {
+    #[default]
+    Auto,
+    Copy,
+    ZeroCopy,
+}
+
+#[cfg(all(target_os = "linux", feature = "xdp"))]
+fn default_xdp_queues() -> Vec<u32> {
+    vec![0]
+}
+
+#[cfg(all(target_os = "linux", feature = "xdp"))]
+fn default_true() -> bool {
+    true
+}
+
+#[cfg(all(target_os = "linux", feature = "xdp"))]
+fn default_xdp_frame_count() -> u32 {
+    4096
+}
+
+#[cfg(all(target_os = "linux", feature = "xdp"))]
+fn default_xdp_frame_size() -> u32 {
+    2048
+}
+
+#[cfg(all(target_os = "linux", feature = "xdp"))]
+fn default_xdp_ring_size() -> u32 {
+    2048
+}
+
+#[cfg(all(target_os = "linux", feature = "xdp"))]
+fn default_xdp_batch_size() -> usize {
+    64
+}
+
+#[cfg(all(target_os = "linux", feature = "xdp"))]
+fn default_xdp_max_concurrent_fallback() -> usize {
+    256
+}
+
+#[cfg(all(target_os = "linux", feature = "xdp"))]
+fn default_xdp_poll_timeout_ms() -> i32 {
+    50
 }
 
 /// Configuration options for UDP sockets.

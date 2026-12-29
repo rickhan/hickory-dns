@@ -639,3 +639,31 @@ fn file_store_zone_path() {
         Err(e) => panic!("expected successful parse: {e:?}"),
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "xdp"))]
+#[test]
+fn test_parse_xdp_config() {
+    let config = Config::from_toml(
+        r#"
+[xdp]
+interface = "eth0"
+queues = [0, 1]
+cpu_cores = [2, 3]
+mode = "skb"
+socket_mode = "copy"
+frame_count = 2048
+frame_size = 2048
+ring_size = 1024
+ipv4_dst = "192.0.2.53"
+"#,
+    )
+    .unwrap();
+    let xdp = config.xdp.expect("xdp config should be present");
+    assert_eq!(xdp.interface, "eth0");
+    assert_eq!(xdp.queues, vec![0, 1]);
+    assert_eq!(xdp.cpu_cores, Some(vec![2, 3]));
+    assert!(xdp.pin_threads);
+    assert_eq!(xdp.mode, super::XdpTomlMode::Skb);
+    assert_eq!(xdp.socket_mode, super::XdpTomlSocketMode::Copy);
+    assert_eq!(xdp.ipv4_dst, Some(Ipv4Addr::new(192, 0, 2, 53)));
+}

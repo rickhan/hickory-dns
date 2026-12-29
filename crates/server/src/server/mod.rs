@@ -70,6 +70,12 @@ mod quic_handler;
 pub use quic_handler::Quic;
 mod request_handler;
 pub use request_handler::{Request, RequestHandler, ResponseInfo};
+#[cfg(feature = "xdp")]
+pub mod xdp;
+#[cfg(all(target_os = "linux", feature = "xdp"))]
+pub use xdp::Xdp;
+#[cfg(feature = "xdp")]
+pub use xdp::{FastTable, FastTableBuilder, XdpConfig, XdpMode, XdpSocketMode};
 
 // TODO, would be nice to have a Slab for buffers here...
 /// A Futures based implementation of a DNS server

@@ -664,6 +664,12 @@ impl<P: RuntimeProvider + Send + Sync> ZoneHandler for InMemoryZoneHandler<P> {
     fn metrics_label(&self) -> &'static str {
         "in-memory"
     }
+
+    #[cfg(feature = "xdp")]
+    async fn snapshot_records(&self) -> Option<Vec<Arc<RecordSet>>> {
+        let inner = self.inner.read().await;
+        Some(inner.records.values().cloned().collect())
+    }
 }
 
 #[cfg(feature = "__dnssec")]

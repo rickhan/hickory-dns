@@ -40,6 +40,8 @@ use hickory_server::server::H3;
 use hickory_server::server::Quic;
 #[cfg(feature = "__tls")]
 use hickory_server::server::{Tls, default_tls_server_config};
+#[cfg(all(target_os = "linux", feature = "xdp"))]
+use hickory_server::server::{Xdp, XdpConfig, XdpMode, XdpSocketMode};
 use hickory_server::{
     server::{Server, Tcp, Udp},
     zone_handler::Catalog,
@@ -47,6 +49,8 @@ use hickory_server::{
 
 mod config;
 use config::{Config, TcpSocketConfig, UdpSocketConfig};
+#[cfg(all(target_os = "linux", feature = "xdp"))]
+use config::{XdpTomlConfig, XdpTomlMode, XdpTomlSocketMode};
 
 #[cfg(feature = "__dnssec")]
 pub mod dnssec;
@@ -377,6 +381,8 @@ impl DnsServer {
             udp_socket: udp_socket_config,
             tcp_socket: tcp_socket_config,
             udp_max_payload_size,
+            #[cfg(all(target_os = "linux", feature = "xdp"))]
+            xdp: xdp_config,
         } = config;
 
         #[cfg(unix)]
@@ -465,7 +471,13 @@ impl DnsServer {
 
         match disable_udp {
             true => info!("UDP protocol is disabled"),
-            false => setup.udp(listen_port)?,
+            false => {
+                #[cfg(all(target_os = "linux", feature = "xdp"))]
+                if let Some(xdp_config) = xdp_config {
+                    setup.xdp(listen_port, xdp_config)?;
+                }
+                setup.udp(listen_port)?;
+            }
         }
 
         match disable_tcp {
@@ -632,6 +644,38 @@ struct ServerSetup<'a> {
 }
 
 impl ServerSetup<'_> {
+    #[cfg(all(target_os = "linux", feature = "xdp"))]
+    fn xdp(&mut self, port: u16, cfg: XdpTomlConfig) -> anyhow::Result<()> {
+        let mut xdp_cfg = XdpConfig::new(cfg.interface, port);
+        xdp_cfg.queues = cfg.queues;
+        xdp_cfg.cpu_cores = cfg.cpu_cores;
+        xdp_cfg.pin_threads = cfg.pin_threads;
+        xdp_cfg.mode = match cfg.mode {
+            XdpTomlMode::Auto => XdpMode::Auto,
+            XdpTomlMode::Skb => XdpMode::Skb,
+            XdpTomlMode::Native => XdpMode::Native,
+            XdpTomlMode::Hw => XdpMode::Hw,
+        };
+        xdp_cfg.socket_mode = match cfg.socket_mode {
+            XdpTomlSocketMode::Auto => XdpSocketMode::Auto,
+            XdpTomlSocketMode::Copy => XdpSocketMode::Copy,
+            XdpTomlSocketMode::ZeroCopy => XdpSocketMode::ZeroCopy,
+        };
+        xdp_cfg.use_need_wakeup = cfg.use_need_wakeup;
+        xdp_cfg.frame_count = cfg.frame_count;
+        xdp_cfg.frame_size = cfg.frame_size;
+        xdp_cfg.ring_size = cfg.ring_size;
+        xdp_cfg.batch_size = cfg.batch_size;
+        xdp_cfg.max_concurrent_fallback = cfg.max_concurrent_fallback;
+        xdp_cfg.poll_timeout_ms = cfg.poll_timeout_ms;
+        xdp_cfg.ipv4_dst = cfg.ipv4_dst;
+        xdp_cfg.ipv6_dst = cfg.ipv6_dst;
+
+        let xdp = Xdp::new(xdp_cfg).context("failed to initialize AF_XDP transport")?;
+        self.server.register(xdp);
+        Ok(())
+    }
+
     fn udp(&mut self, port: u16) -> anyhow::Result<()> {
         #[cfg(unix)]
         let num_sockets = self

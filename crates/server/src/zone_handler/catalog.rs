@@ -28,6 +28,8 @@ use crate::{
     },
     zone_handler::Nsec3QueryInfo,
 };
+#[cfg(feature = "xdp")]
+use crate::server::{FastTable, FastTableBuilder};
 use crate::{
     net::runtime::Time,
     proto::{
@@ -86,9 +88,38 @@ impl RequestHandler for Catalog {
             }
         }
     }
+
+    #[cfg(feature = "xdp")]
+    async fn xdp_fast_table(&self) -> Option<Arc<FastTable>> {
+        Some(self.build_xdp_fast_table().await)
+    }
 }
 
 impl Catalog {
+    /// Builds an immutable, lock-free [`FastTable`] from all single-handler authoritative zones
+    /// in this catalog.
+    ///
+    /// Zones with chained handlers (e.g., a blocklist in front of an authoritative store),
+    /// external zones, or handlers that do not expose a static snapshot are skipped and handled
+    /// via the fallback path.
+    #[cfg(feature = "xdp")]
+    pub async fn build_xdp_fast_table(&self) -> Arc<FastTable> {
+        let mut builder = FastTableBuilder::new();
+        for handlers in self.handlers.values() {
+            if handlers.len() != 1 {
+                continue;
+            }
+            let handler = &handlers[0];
+            if handler.zone_type() != ZoneType::Authoritative {
+                continue;
+            }
+            if let Some(rrsets) = handler.snapshot_records().await {
+                builder.insert_zone(handler.origin(), &rrsets);
+            }
+        }
+        Arc::new(builder.build())
+    }
+
     /// Constructs a new Catalog
     pub fn new() -> Self {
         Self {

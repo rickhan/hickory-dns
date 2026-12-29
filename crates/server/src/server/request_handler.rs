@@ -152,4 +152,11 @@ pub trait RequestHandler: Send + Sync + Unpin + 'static {
     ///
     /// * `request` - the requested action to perform.
     async fn handle_request<T: Time>(&self, request: &Request) -> ResponseInfo;
+
+    /// Optionally builds a lock-free [`super::FastTable`] snapshot for the XDP same-thread fast
+    /// path.
+    #[cfg(feature = "xdp")]
+    async fn xdp_fast_table(&self) -> Option<std::sync::Arc<super::FastTable>> {
+        None
+    }
 }

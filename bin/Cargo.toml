@@ -53,6 +53,7 @@ jemalloc-profiling = ["jemalloc", "tikv-jemallocator/profiling"]
 jemalloc = ["dep:tikv-jemallocator"]
 webpki-roots = ["hickory-server/webpki-roots"]
 rustls-platform-verifier = ["hickory-server/rustls-platform-verifier"]
+xdp = ["hickory-server/xdp"]
 
 [[bin]]
 name = "hickory-dns"

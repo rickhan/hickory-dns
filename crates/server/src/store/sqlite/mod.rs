@@ -1175,6 +1175,15 @@ impl<P: RuntimeProvider + Send + Sync> ZoneHandler for SqliteZoneHandler<P> {
     fn metrics_label(&self) -> &'static str {
         "sqlite"
     }
+
+    #[cfg(feature = "xdp")]
+    async fn snapshot_records(&self) -> Option<Vec<Arc<RecordSet>>> {
+        // Dynamic-update zones mutate records at runtime, so keep them on the live lookup path.
+        if self.allow_update {
+            return None;
+        }
+        self.in_memory.snapshot_records().await
+    }
 }
 
 #[cfg(feature = "__dnssec")]

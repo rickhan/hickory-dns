@@ -68,6 +68,7 @@ webpki-roots = ["hickory-resolver?/webpki-roots"]
 rustls-platform-verifier = ["hickory-resolver?/rustls-platform-verifier"]
 
 testing = []
+xdp = ["dep:libc"]
 
 [dependencies]
 anyhow.workspace = true
@@ -82,6 +83,7 @@ h3 = { workspace = true, optional = true }
 h3-quinn = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 ipnet = { workspace = true, features = ["serde", "std"] }
+libc = { workspace = true, optional = true }
 prefix-trie.workspace = true
 rusqlite = { workspace = true, features = ["bundled", "time"], optional = true }
 rustls = { workspace = true, optional = true }

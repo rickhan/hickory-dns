@@ -210,6 +210,16 @@ pub trait ZoneHandler: Send + Sync {
 
     /// Returns the zone handler metrics label.
     fn metrics_label(&self) -> &'static str;
+
+    /// Returns a snapshot of authoritative [`RecordSet`]s suitable for populating the XDP
+    /// same-thread fast-lookup table.
+    ///
+    /// Zone handlers that allow dynamic updates or serve non-authoritative data should return
+    /// `None` so queries continue through the standard async lookup path.
+    #[cfg(feature = "xdp")]
+    async fn snapshot_records(&self) -> Option<Vec<Arc<RecordSet>>> {
+        None
+    }
 }
 
 /// Extension to ZoneHandler to allow for DNSSEC features

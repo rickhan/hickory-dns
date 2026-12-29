@@ -229,6 +229,11 @@ impl ZoneHandler for FileZoneHandler {
     fn metrics_label(&self) -> &'static str {
         "file"
     }
+
+    #[cfg(feature = "xdp")]
+    async fn snapshot_records(&self) -> Option<Vec<std::sync::Arc<crate::proto::rr::RecordSet>>> {
+        self.in_memory.snapshot_records().await
+    }
 }
 
 #[cfg(feature = "__dnssec")]
