@@ -29,12 +29,14 @@ const BPF_MAP_GET_NEXT_KEY: libc::c_long = 4;
 const BPF_PROG_LOAD: libc::c_long = 5;
 const BPF_OBJ_PIN: libc::c_long = 6;
 const BPF_OBJ_GET: libc::c_long = 7;
+const BPF_LINK_CREATE: libc::c_long = 28;
 const BPF_MAP_TYPE_HASH: u32 = 1;
 const BPF_MAP_TYPE_PERCPU_ARRAY: u32 = 6;
 const BPF_MAP_TYPE_LPM_TRIE: u32 = 11;
 const BPF_MAP_TYPE_XSKMAP: u32 = 17;
 const BPF_F_NO_PREALLOC: u32 = 1 << 0;
 const BPF_PROG_TYPE_XDP: u32 = 6;
+const BPF_XDP: u32 = 37;
 
 // Netlink XDP constants (from linux/if_link.h).
 const IFLA_XDP: u16 = 43;
@@ -536,19 +538,79 @@ pub(crate) fn set_xdp_fd(ifindex: u32, prog_fd: libc::c_int, flags: u32) -> io::
     Ok(())
 }
 
+/// Creates an unpinned `BPF_LINK_TYPE_XDP` link so the kernel automatically detaches the XDP
+/// program when the link fd is closed (including on `SIGKILL` or process crash).
+fn create_xdp_link(ifindex: u32, prog_fd: libc::c_int, mode_flag: u32) -> io::Result<OwnedFd> {
+    let mut attr = BpfAttr::zeroed();
+    attr.put_u32(0, prog_fd as u32); // link_create.prog_fd
+    attr.put_u32(4, ifindex); // link_create.target_ifindex
+    attr.put_u32(8, BPF_XDP); // link_create.attach_type
+    attr.put_u32(12, mode_flag & XDP_FLAGS_MODES); // link_create.flags
+    sys_bpf(BPF_LINK_CREATE, &attr).map(OwnedFd)
+}
+
+/// Returns `true` when `BPF_LINK_CREATE` for `BPF_XDP` is unsupported by this kernel.
+fn is_bpf_link_unsupported(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOSYS | libc::E2BIG)
+    )
+}
+
+/// Attaches `prog_fd` to `ifindex` for `mode_flag` (`DRV`/`SKB`/`HW`).
+///
+/// When `replace_existing` is `false`, prefers `BPF_LINK_CREATE` (`BPF_XDP`, Linux 5.9+) so the
+/// kernel automatically detaches the program on any process exit (including `SIGKILL`/crash), and
+/// falls back to Netlink `RTM_SETLINK` with `XDP_FLAGS_UPDATE_IF_NOEXIST` on older kernels.
+/// Both paths refuse to overwrite an already-attached XDP program (`EBUSY`).
+pub(crate) fn attach_xdp_mode(
+    ifindex: u32,
+    prog_fd: libc::c_int,
+    mode_flag: u32,
+    replace_existing: bool,
+) -> io::Result<(u32, Option<OwnedFd>)> {
+    let mode = mode_flag & XDP_FLAGS_MODES;
+    if replace_existing {
+        set_xdp_fd(ifindex, prog_fd, mode)?;
+        return Ok((mode, None));
+    }
+
+    match create_xdp_link(ifindex, prog_fd, mode) {
+        Ok(link) => Ok((mode, Some(link))),
+        Err(err) if is_bpf_link_unsupported(&err) => {
+            let flags = mode | XDP_FLAGS_UPDATE_IF_NOEXIST;
+            set_xdp_fd(ifindex, prog_fd, flags)?;
+            Ok((flags, None))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// RAII guard that detaches the XDP program from `ifindex` on drop.
+///
+/// When backed by a `bpf_link` fd (`link.is_some()`), closing the fd triggers automatic kernel
+/// detachment even on abrupt termination (`SIGKILL`/OOM/crash). Otherwise falls back to Netlink
+/// `RTM_SETLINK` detachment.
 pub(crate) struct XdpAttachment {
     ifindex: u32,
     flags: u32,
+    link: Option<OwnedFd>,
     _prog: OwnedFd,
     _xsk_map: OwnedFd,
 }
 
 impl XdpAttachment {
-    pub(crate) fn new(ifindex: u32, flags: u32, prog: OwnedFd, xsk_map: OwnedFd) -> Self {
+    pub(crate) fn new(
+        ifindex: u32,
+        flags: u32,
+        link: Option<OwnedFd>,
+        prog: OwnedFd,
+        xsk_map: OwnedFd,
+    ) -> Self {
         Self {
             ifindex,
             flags,
+            link,
             _prog: prog,
             _xsk_map: xsk_map,
         }
@@ -561,10 +623,18 @@ impl XdpAttachment {
     pub(crate) fn flags(&self) -> u32 {
         self.flags
     }
+
+    pub(crate) fn uses_bpf_link(&self) -> bool {
+        self.link.is_some()
+    }
 }
 
 impl Drop for XdpAttachment {
     fn drop(&mut self) {
+        if self.link.take().is_some() {
+            // Closing the bpf_link fd automatically detaches the XDP program in kernel space.
+            return;
+        }
         let detach_flags = self.flags & XDP_FLAGS_MODES;
         if let Err(error) = set_xdp_fd(self.ifindex, -1, detach_flags) {
             warn!(

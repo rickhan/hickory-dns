@@ -74,11 +74,10 @@ use self::{
     packet::{ParsedUdpPacket, finalize_udp_reply, parse_udp_packet, write_udp_reply},
     sys::{
         OwnedFd, XDP_COPY, XDP_FLAGS_DRV_MODE, XDP_FLAGS_HW_MODE, XDP_FLAGS_SKB_MODE,
-        XDP_FLAGS_UPDATE_IF_NOEXIST, XDP_ZEROCOPY, XdpAttachment, XskSocket,
-        bpf_map_delete_bytes, bpf_map_flush, bpf_map_update_bytes, create_xsk_map,
-        if_nametoindex, is_already_attached_error, load_xdp_prog, monotonic_now_ns,
-        pin_current_thread_to_cpu, prepare_blacklist_maps, read_percpu_u64, set_xdp_fd,
-        update_xsk_map,
+        XDP_ZEROCOPY, XdpAttachment, XskSocket, attach_xdp_mode, bpf_map_delete_bytes,
+        bpf_map_flush, bpf_map_update_bytes, create_xsk_map, if_nametoindex,
+        is_already_attached_error, load_xdp_prog, monotonic_now_ns, pin_current_thread_to_cpu,
+        prepare_blacklist_maps, read_percpu_u64, update_xsk_map,
     },
 };
 
@@ -516,54 +515,67 @@ impl Xdp {
         );
         let prog = load_xdp_prog(&insns, "hickory_xdp")?;
 
-        let noexist = if config.replace_existing {
-            0
-        } else {
-            XDP_FLAGS_UPDATE_IF_NOEXIST
+        let (attach_flags, link) = match config.mode {
+            XdpMode::Auto => {
+                match attach_xdp_mode(
+                    ifindex,
+                    prog.as_raw(),
+                    XDP_FLAGS_DRV_MODE,
+                    config.replace_existing,
+                ) {
+                    Ok((flags, link)) => {
+                        info!(
+                            interface = %config.interface,
+                            attach = if link.is_some() { "bpf_link" } else { "netlink" },
+                            "attached XDP program in native (drv) mode"
+                        );
+                        (flags, link)
+                    }
+                    Err(drv_err) if is_already_attached_error(&drv_err) => {
+                        return Err(drv_err);
+                    }
+                    Err(drv_err) => {
+                        warn!(
+                            interface = %config.interface,
+                            %drv_err,
+                            "native XDP attach failed, falling back to generic (skb) mode"
+                        );
+                        let (flags, link) = attach_xdp_mode(
+                            ifindex,
+                            prog.as_raw(),
+                            XDP_FLAGS_SKB_MODE,
+                            config.replace_existing,
+                        )?;
+                        info!(
+                            interface = %config.interface,
+                            attach = if link.is_some() { "bpf_link" } else { "netlink" },
+                            "attached XDP program in generic (skb) mode"
+                        );
+                        (flags, link)
+                    }
+                }
+            }
+            XdpMode::Skb => attach_xdp_mode(
+                ifindex,
+                prog.as_raw(),
+                XDP_FLAGS_SKB_MODE,
+                config.replace_existing,
+            )?,
+            XdpMode::Native => attach_xdp_mode(
+                ifindex,
+                prog.as_raw(),
+                XDP_FLAGS_DRV_MODE,
+                config.replace_existing,
+            )?,
+            XdpMode::Hw => attach_xdp_mode(
+                ifindex,
+                prog.as_raw(),
+                XDP_FLAGS_HW_MODE,
+                config.replace_existing,
+            )?,
         };
 
-        let attach_flags = match config.mode {
-            XdpMode::Auto => match set_xdp_fd(ifindex, prog.as_raw(), XDP_FLAGS_DRV_MODE | noexist)
-            {
-                Ok(()) => {
-                    info!(
-                        interface = %config.interface,
-                        "attached XDP program in native (drv) mode"
-                    );
-                    XDP_FLAGS_DRV_MODE | noexist
-                }
-                Err(drv_err) if is_already_attached_error(&drv_err) => {
-                    return Err(drv_err);
-                }
-                Err(drv_err) => {
-                    warn!(
-                        interface = %config.interface,
-                        %drv_err,
-                        "native XDP attach failed, falling back to generic (skb) mode"
-                    );
-                    set_xdp_fd(ifindex, prog.as_raw(), XDP_FLAGS_SKB_MODE | noexist)?;
-                    info!(
-                        interface = %config.interface,
-                        "attached XDP program in generic (skb) mode"
-                    );
-                    XDP_FLAGS_SKB_MODE | noexist
-                }
-            },
-            XdpMode::Skb => {
-                set_xdp_fd(ifindex, prog.as_raw(), XDP_FLAGS_SKB_MODE | noexist)?;
-                XDP_FLAGS_SKB_MODE | noexist
-            }
-            XdpMode::Native => {
-                set_xdp_fd(ifindex, prog.as_raw(), XDP_FLAGS_DRV_MODE | noexist)?;
-                XDP_FLAGS_DRV_MODE | noexist
-            }
-            XdpMode::Hw => {
-                set_xdp_fd(ifindex, prog.as_raw(), XDP_FLAGS_HW_MODE | noexist)?;
-                XDP_FLAGS_HW_MODE | noexist
-            }
-        };
-
-        let attachment = Arc::new(XdpAttachment::new(ifindex, attach_flags, prog, xsk_map));
+        let attachment = Arc::new(XdpAttachment::new(ifindex, attach_flags, link, prog, xsk_map));
 
         // Only pin freshly-created blacklist maps after XDP attachment succeeded, so an EBUSY
         // fallback to pure UDP never leaves stale maps on bpffs.
@@ -615,6 +627,7 @@ impl Xdp {
             interface = %config.interface,
             port = config.port,
             flags = attachment.flags(),
+            attach = if attachment.uses_bpf_link() { "bpf_link" } else { "netlink" },
             queues = ?config.queues,
             "XDP transport initialized"
         );
